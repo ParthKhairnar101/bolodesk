@@ -1,0 +1,970 @@
+import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  BusinessConfig,
+  ConversationSession,
+  ServiceRequestRecord,
+} from './types.ts';
+
+let dbInstance: Database.Database | null = null;
+
+export function getDatabasePath(): string {
+  const configured = process.env.DATABASE_PATH;
+  if (configured && configured.trim().length > 0) {
+    return path.resolve(process.cwd(), configured.trim());
+  }
+  return path.resolve(process.cwd(), 'data', 'bolodesk.db');
+}
+
+export function getDb(): Database.Database {
+  if (dbInstance) {
+    return dbInstance;
+  }
+
+  const dbPath = getDatabasePath();
+  const dir = path.dirname(dbPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const db = new Database(dbPath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS businesses (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      config_json TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS conversations (
+      id TEXT PRIMARY KEY,
+      business_id TEXT NOT NULL,
+      language TEXT NOT NULL,
+      state TEXT NOT NULL,
+      active_request_type_id TEXT,
+      collected_data_json TEXT NOT NULL,
+      pending_field_key TEXT,
+      asked_optional_keys_json TEXT NOT NULL DEFAULT '[]',
+      messages_json TEXT NOT NULL,
+      linked_request_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS service_requests (
+      id TEXT PRIMARY KEY,
+      business_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      request_type_id TEXT NOT NULL,
+      request_type_name TEXT NOT NULL,
+      customer_name TEXT NOT NULL,
+      customer_phone TEXT NOT NULL,
+      language TEXT NOT NULL,
+      status TEXT NOT NULL,
+      escalation_reason TEXT,
+      owner_note TEXT,
+      fields_json TEXT NOT NULL,
+      transcript_json TEXT NOT NULL,
+      timeline_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_requests_business_status
+      ON service_requests (business_id, status, updated_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_conversations_business
+      ON conversations (business_id, updated_at DESC);
+  `);
+
+  dbInstance = db;
+  seedInitialDataIfEmpty(db);
+  return db;
+}
+
+export function createSampleBusinessConfig(): BusinessConfig {
+  const now = new Date().toISOString();
+  return {
+    id: 'biz_arogya_dental',
+    name: 'Arogya Care Dental & Diagnostics',
+    category: 'Healthcare & Clinic',
+    tagline: 'Neighbourhood dental care and same-day diagnostic consultations',
+    description:
+      'Trusted family dental clinic in Indiranagar offering preventive check-ups, painless root canal care, scaling, and digital dental X-rays with evening and Saturday appointments.',
+    address: '100 Feet Road, HAL 2nd Stage, Indiranagar, Bengaluru 560038',
+    phone: '+91 80 4123 7890',
+    supportedLanguages: ['en', 'hi', 'hinglish'],
+    operatingHours: [
+      { day: 'Monday', open: '09:30', close: '20:00', closed: false },
+      { day: 'Tuesday', open: '09:30', close: '20:00', closed: false },
+      { day: 'Wednesday', open: '09:30', close: '20:00', closed: false },
+      { day: 'Thursday', open: '09:30', close: '20:00', closed: false },
+      { day: 'Friday', open: '09:30', close: '20:00', closed: false },
+      { day: 'Saturday', open: '09:30', close: '18:30', closed: false },
+      { day: 'Sunday', open: '10:00', close: '13:00', closed: true },
+    ],
+    services: [
+      {
+        id: 'srv_consultation',
+        name: 'General Dental Consultation',
+        description: 'Complete oral check-up with treatment plan and doctor consultation.',
+        duration: '20 mins',
+        price: 'Rs. 400',
+        keywords: ['checkup', 'check-up', 'consultation', 'doctor', 'dikhaana', 'daant', 'tooth'],
+      },
+      {
+        id: 'srv_scaling',
+        name: 'Teeth Cleaning & Polishing',
+        description: 'Ultrasonic plaque and tartar removal with gentle enamel polishing.',
+        duration: '35 mins',
+        price: 'Rs. 1,200',
+        keywords: ['cleaning', 'scaling', 'polish', 'safai', 'plaque', 'stain'],
+      },
+      {
+        id: 'srv_root_canal',
+        name: 'Root Canal Assessment',
+        description: 'Diagnostic evaluation and single-sitting or multi-sitting RCT planning.',
+        duration: '45 mins',
+        price: 'Rs. 4,500 onwards',
+        keywords: ['root canal', 'rct', 'cavity', 'keeda', 'filling', 'dard'],
+      },
+      {
+        id: 'srv_xray',
+        name: 'Digital Dental X-Ray (RVG)',
+        description: 'Low-radiation digital imaging ready in 5 minutes.',
+        duration: '10 mins',
+        price: 'Rs. 350',
+        keywords: ['xray', 'x-ray', 'scan', 'rvg', 'photo'],
+      },
+    ],
+    faqs: [
+      {
+        id: 'faq_fee',
+        question: 'What is the consultation fee?',
+        answer:
+          'A general dental consultation is Rs. 400, which includes a full oral check-up and treatment estimate. Digital X-rays, if needed, are Rs. 350.',
+        keywords: ['fee', 'fees', 'price', 'cost', 'charge', 'charges', 'kitna', 'paisa', 'kharcha', 'rupees'],
+      },
+      {
+        id: 'faq_walkin',
+        question: 'Do you accept walk-in patients or only appointments?',
+        answer:
+          'We recommend booking a slot in advance so you do not have to wait, especially in the evenings. Walk-ins are accommodated between scheduled visits.',
+        keywords: ['walk-in', 'walkin', 'appointment', 'bina', 'wait', 'direct', 'aa sakte'],
+      },
+      {
+        id: 'faq_payment',
+        question: 'What payment methods are accepted?',
+        answer:
+          'We accept UPI (Google Pay, PhonePe, Paytm), debit/credit cards, and cash at the front desk. Itemised receipts are provided for insurance claims.',
+        keywords: ['upi', 'gpay', 'phonepe', 'card', 'cash', 'payment', 'pay', 'insurance', 'bill'],
+      },
+      {
+        id: 'faq_parking',
+        question: 'Is parking available near the clinic?',
+        answer:
+          'Yes, two-wheeler parking is available right outside the clinic entrance, and paid street parking is available along 12th Main Road.',
+        keywords: ['parking', 'car', 'bike', 'scooter', 'address', 'location', 'kahan', 'kidhar'],
+      },
+    ],
+    requestTypes: [
+      {
+        id: 'req_appointment',
+        name: 'Appointment Booking',
+        description: 'Schedule a clinic visit for a dental check-up, cleaning, X-ray, or consultation.',
+        keywords: [
+          'book',
+          'booking',
+          'appointment',
+          'slot',
+          'visit',
+          'schedule',
+          'milna',
+          'aana',
+          'karna',
+          'karwana',
+          'chahiye',
+        ],
+        confirmationLabel: 'Clinic Appointment Request',
+        fields: [
+          {
+            key: 'patient_name',
+            label: 'Patient Full Name',
+            type: 'text',
+            required: true,
+            placeholder: 'e.g., Rohan Kulkarni',
+            options: [],
+            promptEn: 'Could you please share the patient’s full name?',
+            promptHi: 'कृपया मरीज़ का पूरा नाम बताएं।',
+            promptHinglish: 'Patient ka poora naam bata dijiye please.',
+          },
+          {
+            key: 'mobile_number',
+            label: 'Mobile Number',
+            type: 'phone',
+            required: true,
+            placeholder: '10-digit mobile number',
+            options: [],
+            promptEn: 'What 10-digit mobile number should we use for confirmation updates?',
+            promptHi: 'पुष्टि संदेश भेजने के लिए कृपया 10 अंकों का मोबाइल नंबर बताएं।',
+            promptHinglish: 'Confirmation ke liye apna 10-digit mobile number share kar dijiye.',
+          },
+          {
+            key: 'service_name',
+            label: 'Service Needed',
+            type: 'select',
+            required: true,
+            placeholder: 'Select a service',
+            options: [
+              'General Dental Consultation',
+              'Teeth Cleaning & Polishing',
+              'Root Canal Assessment',
+              'Digital Dental X-Ray (RVG)',
+            ],
+            promptEn:
+              'Which service would you like to book? (General Dental Consultation, Teeth Cleaning & Polishing, Root Canal Assessment, or Digital Dental X-Ray)',
+            promptHi:
+              'आप कौन-सी सेवा बुक करना चाहते हैं? (General Dental Consultation, Teeth Cleaning & Polishing, Root Canal Assessment, या Digital Dental X-Ray)',
+            promptHinglish:
+              'Aap kaunsi service book karna chahte hain? (General Dental Consultation, Teeth Cleaning & Polishing, Root Canal Assessment, ya Digital Dental X-Ray)',
+          },
+          {
+            key: 'preferred_date',
+            label: 'Preferred Date',
+            type: 'date',
+            required: true,
+            placeholder: 'e.g., Tomorrow or 30 Nov',
+            options: [],
+            promptEn: 'Which date works best for your visit? (e.g., Tomorrow, Monday, or a specific date)',
+            promptHi: 'आप किस तारीख को आना पसंद करेंगे? (जैसे कल, सोमवार या कोई तारीख)',
+            promptHinglish: 'Kis date ko visit karna convenient rahega? (jaise kal, Monday, ya koi date)',
+          },
+          {
+            key: 'preferred_slot',
+            label: 'Preferred Time Slot',
+            type: 'select',
+            required: true,
+            placeholder: 'Morning / Afternoon / Evening',
+            options: ['Morning (9:30 AM - 1:00 PM)', 'Afternoon (1:00 PM - 4:30 PM)', 'Evening (4:30 PM - 8:00 PM)'],
+            promptEn: 'Which time window suits you best: Morning, Afternoon, or Evening?',
+            promptHi: 'आपको कौन-सा समय सुविधाजनक रहेगा: सुबह (Morning), दोपहर (Afternoon), या शाम (Evening)?',
+            promptHinglish: 'Kaunsa time slot best rahega: Morning, Afternoon, ya Evening?',
+          },
+          {
+            key: 'symptoms_notes',
+            label: 'Symptoms or Notes',
+            type: 'text',
+            required: false,
+            placeholder: 'Optional note about discomfort or preferences',
+            options: [],
+            promptEn: 'Any specific symptoms, pain, or notes you would like the doctor to know? (You can say "skip" if none.)',
+            promptHi: 'क्या कोई विशेष समस्या या नोट डॉक्टर को बताना है? (यदि नहीं, तो "skip" लिखें।)',
+            promptHinglish: 'Koi specific problem ya note doctor ko batana hai? (Nahi toh "skip" bol sakte hain.)',
+          },
+          {
+            key: 'first_visit',
+            label: 'First Visit to Clinic',
+            type: 'select',
+            required: false,
+            placeholder: 'Yes / No',
+            options: ['Yes', 'No'],
+            promptEn: 'Is this your first visit to Arogya Care Dental? (Yes / No, or "skip")',
+            promptHi: 'क्या आरोग्य केयर डेंटल में यह आपकी पहली विज़िट है? (हाँ / नहीं, या "skip")',
+            promptHinglish: 'Kya Arogya Care mein yeh aapki pehli visit hai? (Yes / No, ya "skip")',
+          },
+        ],
+      },
+    ],
+    escalationRules: {
+      allowCustomerEscalation: true,
+      triggerKeywords: [
+        'human',
+        'person',
+        'owner',
+        'staff',
+        'receptionist',
+        'call back',
+        'callback',
+        'talk to someone',
+        'insaan',
+        'baat karni',
+        'baat karo',
+        'doctor se baat',
+        'madad',
+      ],
+      autoEscalateUrgentKeywords: [
+        'severe pain',
+        'bleeding',
+        'emergency',
+        'swelling',
+        'accident',
+        'broken tooth',
+        'bahut dard',
+        'khoon',
+        'sujan',
+        'urgent',
+      ],
+      escalateAfterHours: false,
+      callbackSlaText: 'Within 15 minutes during clinic hours (Mon-Sat, 9:30 AM - 8:00 PM)',
+      escalationMessageEn:
+        'I have flagged this conversation for our front-desk coordinator right away. Someone from our team will call you back within 15 minutes during clinic hours.',
+      escalationMessageHi:
+        'मैंने आपकी बात तुरंत हमारे क्लिनिक के फ्रंट-डेस्क स्टाफ को भेज दी है। क्लिनिक के समय में 15 मिनट के भीतर हमारी टीम आपको कॉल करेगी।',
+      escalationMessageHinglish:
+        'Maine aapka request turant hamare clinic team ko escalate kar diya hai. Clinic hours mein 15 minute ke andar aapko callback mil jayega.',
+    },
+    updatedAt: now,
+  };
+}
+
+function seedInitialDataIfEmpty(db: Database.Database): void {
+  const row = db.prepare('SELECT COUNT(*) as count FROM businesses').get() as { count: number };
+  if (row.count > 0) {
+    return;
+  }
+
+  const business = createSampleBusinessConfig();
+  const now = new Date();
+  const t1 = new Date(now.getTime() - 1000 * 60 * 95).toISOString();
+  const t2 = new Date(now.getTime() - 1000 * 60 * 48).toISOString();
+  const t3 = new Date(now.getTime() - 1000 * 60 * 18).toISOString();
+
+  db.prepare(
+    `INSERT INTO businesses (id, name, config_json, is_active, created_at, updated_at)
+     VALUES (?, ?, ?, 1, ?, ?)`
+  ).run(business.id, business.name, JSON.stringify(business), business.updatedAt, business.updatedAt);
+
+  const sampleRequests: Array<{
+    req: ServiceRequestRecord;
+    conv: ConversationSession;
+  }> = [
+    {
+      conv: {
+        id: 'conv_seed_1',
+        businessId: business.id,
+        language: 'hinglish',
+        state: 'submitted',
+        activeRequestTypeId: 'req_appointment',
+        collectedData: {
+          patient_name: 'Ananya Deshmukh',
+          mobile_number: '9845011223',
+          service_name: 'Teeth Cleaning & Polishing',
+          preferred_date: 'Tomorrow',
+          preferred_slot: 'Evening (4:30 PM - 8:00 PM)',
+          symptoms_notes: 'Mild sensitivity near lower molar',
+          first_visit: 'No',
+        },
+        pendingFieldKey: null,
+        askedOptionalKeys: ['symptoms_notes', 'first_visit'],
+        messages: [
+          {
+            id: 'm_s1_1',
+            role: 'customer',
+            content: 'Hi, mujhe kal shaam ko teeth cleaning ke liye appointment book karni hai.',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+          {
+            id: 'm_s1_2',
+            role: 'assistant',
+            content: 'Bilkul! Main aapki Teeth Cleaning & Polishing appointment book karne mein madad kar sakta hoon. Patient ka poora naam bata dijiye please.',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+          {
+            id: 'm_s1_3',
+            role: 'customer',
+            content: 'Ananya Deshmukh, number 9845011223. Mild sensitivity hai neeche wale daant mein.',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+          {
+            id: 'm_s1_4',
+            role: 'assistant',
+            content: 'Details confirm karne ke liye ready hain: Ananya Deshmukh · 9845011223 · Teeth Cleaning & Polishing · Tomorrow · Evening (4:30 PM - 8:00 PM). Kya main request submit kar doon?',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+          {
+            id: 'm_s1_5',
+            role: 'customer',
+            content: 'Haan, confirm kar do.',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+        ],
+        linkedRequestId: 'REQ-1042',
+        createdAt: t3,
+        updatedAt: t3,
+      },
+      req: {
+        id: 'REQ-1042',
+        businessId: business.id,
+        conversationId: 'conv_seed_1',
+        requestTypeId: 'req_appointment',
+        requestTypeName: 'Appointment Booking',
+        customerName: 'Ananya Deshmukh',
+        customerPhone: '9845011223',
+        language: 'hinglish',
+        status: 'pending',
+        escalationReason: null,
+        ownerNote: null,
+        fields: {
+          patient_name: 'Ananya Deshmukh',
+          mobile_number: '9845011223',
+          service_name: 'Teeth Cleaning & Polishing',
+          preferred_date: 'Tomorrow',
+          preferred_slot: 'Evening (4:30 PM - 8:00 PM)',
+          symptoms_notes: 'Mild sensitivity near lower molar',
+          first_visit: 'No',
+        },
+        transcript: [
+          {
+            id: 'm_s1_1',
+            role: 'customer',
+            content: 'Hi, mujhe kal shaam ko teeth cleaning ke liye appointment book karni hai.',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+          {
+            id: 'm_s1_2',
+            role: 'assistant',
+            content: 'Bilkul! Main aapki Teeth Cleaning & Polishing appointment book karne mein madad kar sakta hoon. Patient ka poora naam bata dijiye please.',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+          {
+            id: 'm_s1_3',
+            role: 'customer',
+            content: 'Ananya Deshmukh, number 9845011223. Mild sensitivity hai neeche wale daant mein.',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+          {
+            id: 'm_s1_4',
+            role: 'assistant',
+            content: 'Details confirm karne ke liye ready hain: Ananya Deshmukh · 9845011223 · Teeth Cleaning & Polishing · Tomorrow · Evening (4:30 PM - 8:00 PM). Kya main request submit kar doon?',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+          {
+            id: 'm_s1_5',
+            role: 'customer',
+            content: 'Haan, confirm kar do.',
+            language: 'hinglish',
+            timestamp: t3,
+          },
+        ],
+        timeline: [
+          {
+            id: 'tl_1',
+            action: 'submitted',
+            note: 'Customer confirmed appointment request in Hinglish.',
+            actor: 'customer',
+            timestamp: t3,
+          },
+        ],
+        createdAt: t3,
+        updatedAt: t3,
+      },
+    },
+    {
+      conv: {
+        id: 'conv_seed_2',
+        businessId: business.id,
+        language: 'hi',
+        state: 'escalated',
+        activeRequestTypeId: null,
+        collectedData: {
+          patient_name: 'Rajesh Sharma',
+          mobile_number: '9900123456',
+          symptoms_notes: 'सुबह से दाँत में तेज़ दर्द और हल्की सूजन है',
+        },
+        pendingFieldKey: null,
+        askedOptionalKeys: [],
+        messages: [
+          {
+            id: 'm_s2_1',
+            role: 'customer',
+            content: 'नमस्ते, सुबह से मेरे दाँत में बहुत दर्द और सूजन है। क्या डॉक्टर से अभी बात हो सकती है?',
+            language: 'hi',
+            timestamp: t2,
+          },
+          {
+            id: 'm_s2_2',
+            role: 'assistant',
+            content: 'मैंने आपकी बात तुरंत हमारे क्लिनिक के फ्रंट-डेस्क स्टाफ को भेज दी है। क्लिनिक के समय में 15 मिनट के भीतर हमारी टीम आपको कॉल करेगी।',
+            language: 'hi',
+            timestamp: t2,
+          },
+        ],
+        linkedRequestId: 'REQ-1041',
+        createdAt: t2,
+        updatedAt: t2,
+      },
+      req: {
+        id: 'REQ-1041',
+        businessId: business.id,
+        conversationId: 'conv_seed_2',
+        requestTypeId: 'human_escalation',
+        requestTypeName: 'Urgent Human Callback',
+        customerName: 'Rajesh Sharma',
+        customerPhone: '9900123456',
+        language: 'hi',
+        status: 'escalated',
+        escalationReason: 'Urgent keyword detected: दर्द / सूजन (severe pain & swelling)',
+        ownerNote: 'Priority dental pain callback requested.',
+        fields: {
+          patient_name: 'Rajesh Sharma',
+          mobile_number: '9900123456',
+          symptoms_notes: 'सुबह से दाँत में तेज़ दर्द और हल्की सूजन है',
+        },
+        transcript: [
+          {
+            id: 'm_s2_1',
+            role: 'customer',
+            content: 'नमस्ते, सुबह से मेरे दाँत में बहुत दर्द और सूजन है। क्या डॉक्टर से अभी बात हो सकती है?',
+            language: 'hi',
+            timestamp: t2,
+          },
+          {
+            id: 'm_s2_2',
+            role: 'assistant',
+            content: 'मैंने आपकी बात तुरंत हमारे क्लिनिक के फ्रंट-डेस्क स्टाफ को भेज दी है। क्लिनिक के समय में 15 मिनट के भीतर हमारी टीम आपको कॉल करेगी।',
+            language: 'hi',
+            timestamp: t2,
+          },
+        ],
+        timeline: [
+          {
+            id: 'tl_2',
+            action: 'escalated',
+            note: 'Auto-escalated due to urgent pain/swelling keywords.',
+            actor: 'assistant',
+            timestamp: t2,
+          },
+        ],
+        createdAt: t2,
+        updatedAt: t2,
+      },
+    },
+    {
+      conv: {
+        id: 'conv_seed_3',
+        businessId: business.id,
+        language: 'en',
+        state: 'submitted',
+        activeRequestTypeId: 'req_appointment',
+        collectedData: {
+          patient_name: 'Karthik Nair',
+          mobile_number: '9880445566',
+          service_name: 'General Dental Consultation',
+          preferred_date: 'Saturday',
+          preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+          first_visit: 'Yes',
+        },
+        pendingFieldKey: null,
+        askedOptionalKeys: ['symptoms_notes', 'first_visit'],
+        messages: [
+          {
+            id: 'm_s3_1',
+            role: 'customer',
+            content: 'Hello, I would like to book a general dental consultation for Saturday morning.',
+            language: 'en',
+            timestamp: t1,
+          },
+          {
+            id: 'm_s3_2',
+            role: 'assistant',
+            content: 'I can help you schedule a General Dental Consultation for Saturday morning. Could you please share the patient’s full name?',
+            language: 'en',
+            timestamp: t1,
+          },
+          {
+            id: 'm_s3_3',
+            role: 'customer',
+            content: 'Karthik Nair, 9880445566. Yes, this is my first visit.',
+            language: 'en',
+            timestamp: t1,
+          },
+        ],
+        linkedRequestId: 'REQ-1040',
+        createdAt: t1,
+        updatedAt: t1,
+      },
+      req: {
+        id: 'REQ-1040',
+        businessId: business.id,
+        conversationId: 'conv_seed_3',
+        requestTypeId: 'req_appointment',
+        requestTypeName: 'Appointment Booking',
+        customerName: 'Karthik Nair',
+        customerPhone: '9880445566',
+        language: 'en',
+        status: 'approved',
+        escalationReason: null,
+        ownerNote: 'Confirmed for 10:30 AM slot with Dr. Meera.',
+        fields: {
+          patient_name: 'Karthik Nair',
+          mobile_number: '9880445566',
+          service_name: 'General Dental Consultation',
+          preferred_date: 'Saturday',
+          preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+          first_visit: 'Yes',
+        },
+        transcript: [
+          {
+            id: 'm_s3_1',
+            role: 'customer',
+            content: 'Hello, I would like to book a general dental consultation for Saturday morning.',
+            language: 'en',
+            timestamp: t1,
+          },
+          {
+            id: 'm_s3_2',
+            role: 'assistant',
+            content: 'I can help you schedule a General Dental Consultation for Saturday morning. Could you please share the patient’s full name?',
+            language: 'en',
+            timestamp: t1,
+          },
+          {
+            id: 'm_s3_3',
+            role: 'customer',
+            content: 'Karthik Nair, 9880445566. Yes, this is my first visit.',
+            language: 'en',
+            timestamp: t1,
+          },
+        ],
+        timeline: [
+          {
+            id: 'tl_3a',
+            action: 'submitted',
+            note: 'Request submitted via Customer Voice Desk.',
+            actor: 'customer',
+            timestamp: t1,
+          },
+          {
+            id: 'tl_3b',
+            action: 'approved',
+            note: 'Confirmed for 10:30 AM slot with Dr. Meera.',
+            actor: 'owner',
+            timestamp: t1,
+          },
+        ],
+        createdAt: t1,
+        updatedAt: t1,
+      },
+    },
+  ];
+
+  const insertConv = db.prepare(
+    `INSERT INTO conversations (
+      id, business_id, language, state, active_request_type_id,
+      collected_data_json, pending_field_key, asked_optional_keys_json,
+      messages_json, linked_request_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  const insertReq = db.prepare(
+    `INSERT INTO service_requests (
+      id, business_id, conversation_id, request_type_id, request_type_name,
+      customer_name, customer_phone, language, status, escalation_reason,
+      owner_note, fields_json, transcript_json, timeline_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  for (const item of sampleRequests) {
+    const c = item.conv;
+    insertConv.run(
+      c.id,
+      c.businessId,
+      c.language,
+      c.state,
+      c.activeRequestTypeId,
+      JSON.stringify(c.collectedData),
+      c.pendingFieldKey,
+      JSON.stringify(c.askedOptionalKeys),
+      JSON.stringify(c.messages),
+      c.linkedRequestId,
+      c.createdAt,
+      c.updatedAt
+    );
+
+    const r = item.req;
+    insertReq.run(
+      r.id,
+      r.businessId,
+      r.conversationId,
+      r.requestTypeId,
+      r.requestTypeName,
+      r.customerName,
+      r.customerPhone,
+      r.language,
+      r.status,
+      r.escalationReason,
+      r.ownerNote,
+      JSON.stringify(r.fields),
+      JSON.stringify(r.transcript),
+      JSON.stringify(r.timeline),
+      r.createdAt,
+      r.updatedAt
+    );
+  }
+}
+
+export function getActiveBusiness(): BusinessConfig {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT config_json FROM businesses WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 1')
+    .get() as { config_json: string } | undefined;
+
+  if (!row) {
+    const sample = createSampleBusinessConfig();
+    db.prepare(
+      `INSERT INTO businesses (id, name, config_json, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`
+    ).run(sample.id, sample.name, JSON.stringify(sample), sample.updatedAt, sample.updatedAt);
+    return sample;
+  }
+  return JSON.parse(row.config_json) as BusinessConfig;
+}
+
+export function listBusinesses(): BusinessConfig[] {
+  const db = getDb();
+  const rows = db
+    .prepare('SELECT config_json FROM businesses ORDER BY is_active DESC, updated_at DESC')
+    .all() as Array<{ config_json: string }>;
+  return rows.map((r) => JSON.parse(r.config_json) as BusinessConfig);
+}
+
+export function saveBusinessConfig(config: BusinessConfig): BusinessConfig {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const updated: BusinessConfig = { ...config, updatedAt: now };
+
+  const existing = db.prepare('SELECT id FROM businesses WHERE id = ?').get(updated.id);
+  if (existing) {
+    db.prepare(
+      `UPDATE businesses SET name = ?, config_json = ?, updated_at = ? WHERE id = ?`
+    ).run(updated.name, JSON.stringify(updated), now, updated.id);
+  } else {
+    db.prepare('UPDATE businesses SET is_active = 0').run();
+    db.prepare(
+      `INSERT INTO businesses (id, name, config_json, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`
+    ).run(updated.id, updated.name, JSON.stringify(updated), now, now);
+  }
+  return updated;
+}
+
+export function setActiveBusiness(businessId: string): BusinessConfig | null {
+  const db = getDb();
+  const existing = db.prepare('SELECT config_json FROM businesses WHERE id = ?').get(businessId) as
+    | { config_json: string }
+    | undefined;
+  if (!existing) {
+    return null;
+  }
+  db.prepare('UPDATE businesses SET is_active = 0').run();
+  db.prepare('UPDATE businesses SET is_active = 1 WHERE id = ?').run(businessId);
+  return JSON.parse(existing.config_json) as BusinessConfig;
+}
+
+export function getConversationById(id: string): ConversationSession | null {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as
+    | Record<string, string | null>
+    | undefined;
+  if (!row) {
+    return null;
+  }
+  return mapConversationRow(row);
+}
+
+export function saveConversation(session: ConversationSession): ConversationSession {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const updated: ConversationSession = { ...session, updatedAt: now };
+
+  const existing = db.prepare('SELECT id FROM conversations WHERE id = ?').get(updated.id);
+  if (existing) {
+    db.prepare(
+      `UPDATE conversations SET
+        language = ?,
+        state = ?,
+        active_request_type_id = ?,
+        collected_data_json = ?,
+        pending_field_key = ?,
+        asked_optional_keys_json = ?,
+        messages_json = ?,
+        linked_request_id = ?,
+        updated_at = ?
+       WHERE id = ?`
+    ).run(
+      updated.language,
+      updated.state,
+      updated.activeRequestTypeId,
+      JSON.stringify(updated.collectedData),
+      updated.pendingFieldKey,
+      JSON.stringify(updated.askedOptionalKeys),
+      JSON.stringify(updated.messages),
+      updated.linkedRequestId,
+      now,
+      updated.id
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO conversations (
+        id, business_id, language, state, active_request_type_id,
+        collected_data_json, pending_field_key, asked_optional_keys_json,
+        messages_json, linked_request_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      updated.id,
+      updated.businessId,
+      updated.language,
+      updated.state,
+      updated.activeRequestTypeId,
+      JSON.stringify(updated.collectedData),
+      updated.pendingFieldKey,
+      JSON.stringify(updated.askedOptionalKeys),
+      JSON.stringify(updated.messages),
+      updated.linkedRequestId,
+      updated.createdAt,
+      now
+    );
+  }
+  return updated;
+}
+
+export function listServiceRequests(businessId: string): ServiceRequestRecord[] {
+  const db = getDb();
+  const rows = db
+    .prepare('SELECT * FROM service_requests WHERE business_id = ? ORDER BY updated_at DESC')
+    .all(businessId) as Array<Record<string, string | null>>;
+  return rows.map(mapRequestRow);
+}
+
+export function getServiceRequestById(id: string): ServiceRequestRecord | null {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM service_requests WHERE id = ?').get(id) as
+    | Record<string, string | null>
+    | undefined;
+  if (!row) {
+    return null;
+  }
+  return mapRequestRow(row);
+}
+
+export function saveServiceRequest(req: ServiceRequestRecord): ServiceRequestRecord {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const updated: ServiceRequestRecord = { ...req, updatedAt: now };
+
+  const existing = db.prepare('SELECT id FROM service_requests WHERE id = ?').get(updated.id);
+  if (existing) {
+    db.prepare(
+      `UPDATE service_requests SET
+        customer_name = ?,
+        customer_phone = ?,
+        status = ?,
+        escalation_reason = ?,
+        owner_note = ?,
+        fields_json = ?,
+        transcript_json = ?,
+        timeline_json = ?,
+        updated_at = ?
+       WHERE id = ?`
+    ).run(
+      updated.customerName,
+      updated.customerPhone,
+      updated.status,
+      updated.escalationReason,
+      updated.ownerNote,
+      JSON.stringify(updated.fields),
+      JSON.stringify(updated.transcript),
+      JSON.stringify(updated.timeline),
+      now,
+      updated.id
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO service_requests (
+        id, business_id, conversation_id, request_type_id, request_type_name,
+        customer_name, customer_phone, language, status, escalation_reason,
+        owner_note, fields_json, transcript_json, timeline_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      updated.id,
+      updated.businessId,
+      updated.conversationId,
+      updated.requestTypeId,
+      updated.requestTypeName,
+      updated.customerName,
+      updated.customerPhone,
+      updated.language,
+      updated.status,
+      updated.escalationReason,
+      updated.ownerNote,
+      JSON.stringify(updated.fields),
+      JSON.stringify(updated.transcript),
+      JSON.stringify(updated.timeline),
+      updated.createdAt,
+      now
+    );
+  }
+  return updated;
+}
+
+export function generateRequestId(): string {
+  const db = getDb();
+  const row = db.prepare('SELECT COUNT(*) as count FROM service_requests').get() as { count: number };
+  const num = 1040 + row.count + 1;
+  return `REQ-${num}`;
+}
+
+function mapConversationRow(row: Record<string, string | null>): ConversationSession {
+  return {
+    id: String(row.id),
+    businessId: String(row.business_id),
+    language: (row.language as ConversationSession['language']) || 'en',
+    state: (row.state as ConversationSession['state']) || 'idle',
+    activeRequestTypeId: row.active_request_type_id || null,
+    collectedData: JSON.parse(row.collected_data_json || '{}'),
+    pendingFieldKey: row.pending_field_key || null,
+    askedOptionalKeys: JSON.parse(row.asked_optional_keys_json || '[]'),
+    messages: JSON.parse(row.messages_json || '[]'),
+    linkedRequestId: row.linked_request_id || null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapRequestRow(row: Record<string, string | null>): ServiceRequestRecord {
+  return {
+    id: String(row.id),
+    businessId: String(row.business_id),
+    conversationId: String(row.conversation_id),
+    requestTypeId: String(row.request_type_id),
+    requestTypeName: String(row.request_type_name),
+    customerName: String(row.customer_name),
+    customerPhone: String(row.customer_phone),
+    language: (row.language as ServiceRequestRecord['language']) || 'en',
+    status: (row.status as ServiceRequestRecord['status']) || 'pending',
+    escalationReason: row.escalation_reason || null,
+    ownerNote: row.owner_note || null,
+    fields: JSON.parse(row.fields_json || '{}'),
+    transcript: JSON.parse(row.transcript_json || '[]'),
+    timeline: JSON.parse(row.timeline_json || '[]'),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}

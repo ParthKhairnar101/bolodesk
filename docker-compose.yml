@@ -1,0 +1,15 @@
+services:
+  bolodesk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bolodesk-app
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DATABASE_PATH=/app/data/bolodesk.db
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

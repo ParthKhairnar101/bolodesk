@@ -1,0 +1,146 @@
+export type SupportedLanguage = 'en' | 'hi' | 'hinglish';
+
+export type FieldType = 'text' | 'phone' | 'date' | 'time' | 'select';
+
+export interface OperatingHour {
+  day: string;
+  open: string;
+  close: string;
+  closed: boolean;
+}
+
+export interface ServiceItem {
+  id: string;
+  name: string;
+  description: string;
+  duration: string;
+  price: string;
+  keywords: string[];
+}
+
+export interface FaqItem {
+  id: string;
+  question: string;
+  answer: string;
+  keywords: string[];
+}
+
+export interface RequestFieldConfig {
+  key: string;
+  label: string;
+  type: FieldType;
+  required: boolean;
+  placeholder: string;
+  options: string[];
+  promptEn: string;
+  promptHi: string;
+  promptHinglish: string;
+}
+
+export interface RequestTypeConfig {
+  id: string;
+  name: string;
+  description: string;
+  keywords: string[];
+  confirmationLabel: string;
+  fields: RequestFieldConfig[];
+}
+
+export interface EscalationRulesConfig {
+  allowCustomerEscalation: boolean;
+  triggerKeywords: string[];
+  autoEscalateUrgentKeywords: string[];
+  escalateAfterHours: boolean;
+  callbackSlaText: string;
+  escalationMessageEn: string;
+  escalationMessageHi: string;
+  escalationMessageHinglish: string;
+}
+
+export interface BusinessConfig {
+  id: string;
+  name: string;
+  category: string;
+  tagline: string;
+  description: string;
+  address: string;
+  phone: string;
+  supportedLanguages: SupportedLanguage[];
+  operatingHours: OperatingHour[];
+  services: ServiceItem[];
+  faqs: FaqItem[];
+  requestTypes: RequestTypeConfig[];
+  escalationRules: EscalationRulesConfig;
+  updatedAt: string;
+}
+
+export type ConversationWorkflowState =
+  | 'idle'
+  | 'collecting_fields'
+  | 'awaiting_confirmation'
+  | 'submitted'
+  | 'escalated';
+
+export interface ChatMessage {
+  id: string;
+  role: 'customer' | 'assistant' | 'system' | 'owner';
+  content: string;
+  language: SupportedLanguage;
+  timestamp: string;
+  metadata?: {
+    intent?: string;
+    requestId?: string;
+    escalationReason?: string;
+  };
+}
+
+export interface ConversationSession {
+  id: string;
+  businessId: string;
+  language: SupportedLanguage;
+  state: ConversationWorkflowState;
+  activeRequestTypeId: string | null;
+  collectedData: Record<string, string>;
+  pendingFieldKey: string | null;
+  askedOptionalKeys: string[];
+  messages: ChatMessage[];
+  linkedRequestId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RequestStatus =
+  | 'pending'
+  | 'needs_info'
+  | 'escalated'
+  | 'approved'
+  | 'rejected';
+
+export interface RequestActionLog {
+  id: string;
+  action: 'submitted' | 'approved' | 'rejected' | 'requested_info' | 'marked_callback' | 'escalated' | 'customer_reply';
+  note: string;
+  actor: 'customer' | 'assistant' | 'owner';
+  timestamp: string;
+}
+
+export interface ServiceRequestRecord {
+  id: string;
+  businessId: string;
+  conversationId: string;
+  requestTypeId: string;
+  requestTypeName: string;
+  customerName: string;
+  customerPhone: string;
+  language: SupportedLanguage;
+  status: RequestStatus;
+  escalationReason: string | null;
+  ownerNote: string | null;
+  fields: Record<string, string>;
+  transcript: ChatMessage[];
+  timeline: RequestActionLog[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ActiveScreen = 'desk' | 'inbox' | 'setup';
