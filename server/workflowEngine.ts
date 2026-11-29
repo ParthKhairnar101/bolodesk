@@ -48,8 +48,16 @@ export function detectLanguageFromText(
   const trimmed = text.trim();
   if (!trimmed) return fallback;
 
-  // Devanagari script -> Hindi
+  // Devanagari script -> check if code-mixed with Latin words (Saaras codemix output) or pure Hindi
   if (/[\u0900-\u097F]/.test(trimmed)) {
+    const latinWords = trimmed
+      .toLowerCase()
+      .replace(/[^a-z\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 2);
+    if (latinWords.length >= 1 && supported.includes('hinglish')) {
+      return 'hinglish';
+    }
     if (supported.includes('hi')) return 'hi';
     if (supported.includes('hinglish')) return 'hinglish';
     return supported[0] ?? 'en';
@@ -287,12 +295,12 @@ function prefillFieldsFromMessage(
       if (matched) next[field.key] = matched;
     } else if (field.type === 'date') {
       const dateMatch = norm.match(
-        /\b(today|tomorrow|kal|aaj|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/i
+        /(?:\b(today|tomorrow|kal|aaj|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b|कल|आज)/i
       );
       if (dateMatch) {
-        const raw = dateMatch[1];
-        if (raw === 'kal') next[field.key] = 'Tomorrow';
-        else if (raw === 'aaj') next[field.key] = 'Today';
+        const raw = dateMatch[1] || dateMatch[0];
+        if (raw === 'kal' || raw === 'कल') next[field.key] = 'Tomorrow';
+        else if (raw === 'aaj' || raw === 'आज') next[field.key] = 'Today';
         else next[field.key] = raw.charAt(0).toUpperCase() + raw.slice(1);
       }
     }
@@ -349,7 +357,7 @@ function answerBusinessQuestion(
   // 1. Operating hours check
   const hoursKeywords = [
     'hour', 'hours', 'timing', 'timings', 'open', 'close', 'closed', 'schedule',
-    'khula', 'khulta', 'band', 'samay', 'baje', 'sunday', 'saturday', 'समय', 'खुला', 'बंद',
+    'khula', 'khulta', 'band', 'samay', 'baje', 'sunday', 'saturday', 'समय', 'खुला', 'बंद', 'कब', 'बजे', 'टाइम',
   ];
   if (hoursKeywords.some((k) => norm.includes(k))) {
     const openDays = business.operatingHours.filter((h) => !h.closed);
@@ -510,6 +518,17 @@ function answerBusinessQuestion(
   return { matched: false, reply: '' };
 }
 
+const GENERIC_DEVANAGARI_SYNONYMS: Record<string, string[]> = {
+  book: ['बुक', 'बुकिंग'],
+  booking: ['बुकिंग', 'बुक'],
+  appointment: ['अपॉइंटमेंट', 'मुलाकात'],
+  schedule: ['शेड्यूल'],
+  request: ['अनुरोध', 'रिक्वेस्ट'],
+  visit: ['विज़िट', 'आना'],
+  order: ['ऑर्डर'],
+  inquiry: ['पूछताछ', 'जानकारी'],
+};
+
 function matchRequestType(text: string, business: BusinessConfig): RequestTypeConfig | null {
   const norm = normalizeText(text);
   let best: RequestTypeConfig | null = null;
@@ -519,7 +538,16 @@ function matchRequestType(text: string, business: BusinessConfig): RequestTypeCo
     let score = 0;
     if (norm.includes(normalizeText(rt.name))) score += 4;
     for (const kw of rt.keywords) {
-      if (kw && norm.includes(normalizeText(kw))) score += 2;
+      if (!kw) continue;
+      const nkw = normalizeText(kw);
+      if (norm.includes(nkw)) {
+        score += 2;
+      } else {
+        const syns = GENERIC_DEVANAGARI_SYNONYMS[nkw];
+        if (syns && syns.some((s) => norm.includes(s))) {
+          score += 2;
+        }
+      }
     }
     if (score > bestScore) {
       bestScore = score;

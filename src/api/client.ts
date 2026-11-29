@@ -3,6 +3,9 @@ import type {
   ConversationSession,
   ServiceRequestRecord,
   SupportedLanguage,
+  VoiceStatus,
+  VoiceSynthesizeResponse,
+  VoiceTranscribeResponse,
 } from '../types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -23,6 +26,40 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getVoiceStatus(): Promise<VoiceStatus> {
+    return requestJson('/api/voice/status');
+  },
+
+  async transcribeAudio(
+    audioBlob: Blob,
+    languageHint: SupportedLanguage | 'auto'
+  ): Promise<VoiceTranscribeResponse> {
+    const form = new FormData();
+    form.append('audio', audioBlob, 'recording.wav');
+    form.append('languageHint', languageHint);
+
+    const res = await fetch('/api/voice/transcribe', {
+      method: 'POST',
+      body: form,
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const message =
+        (data && typeof data.error === 'string' && data.error) ||
+        `Transcription failed (${res.status})`;
+      throw new Error(message);
+    }
+    return data as VoiceTranscribeResponse;
+  },
+
+  synthesizeSpeech(text: string, language: SupportedLanguage): Promise<VoiceSynthesizeResponse> {
+    return requestJson('/api/voice/synthesize', {
+      method: 'POST',
+      body: JSON.stringify({ text, language }),
+    });
+  },
+
   getBusiness(): Promise<{ business: BusinessConfig }> {
     return requestJson('/api/business');
   },

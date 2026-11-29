@@ -7,9 +7,10 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - NODE_ENV=production
-      - PORT=3000
-      - DATABASE_PATH=/app/data/bolodesk.db
+      NODE_ENV: production
+      PORT: "3000"
+      DATABASE_PATH: /app/data/bolodesk.db
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
     volumes:
       - ./data:/app/data
     restart: unless-stopped

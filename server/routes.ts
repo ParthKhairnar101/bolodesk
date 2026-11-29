@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import express from 'express';
+import multer from 'multer';
 import {
   createSampleBusinessConfig,
   generateRequestId,
@@ -28,6 +29,14 @@ import {
   escalateConversationSession,
   processCustomerMessage,
 } from './workflowEngine.ts';
+import {
+  getVoiceStatus,
+  MAX_AUDIO_BYTES,
+  synthesizeWithSarvam,
+  transcribeWithSarvam,
+  VoiceServiceError,
+  type SttLanguageHint,
+} from './sarvamVoice.ts';
 
 const VALID_LANGUAGES = new Set<SupportedLanguage>(['en', 'hi', 'hinglish']);
 const VALID_FIELD_TYPES = new Set(['text', 'phone', 'date', 'time', 'select']);
@@ -113,6 +122,83 @@ export function createApiRouter(): express.Router {
 
   // Ensure DB initialized
   getDb();
+
+  const uploadAudio = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: MAX_AUDIO_BYTES,
+      files: 1,
+    },
+  });
+
+  // Voice API routes (Sarvam AI Saaras v4 & Bulbul v4 Flash)
+  router.get('/voice/status', (_req, res) => {
+    res.json(getVoiceStatus());
+  });
+
+  router.post('/voice/transcribe', (req, res) => {
+    uploadAudio.single('audio')(req, res, async (uploadErr: unknown) => {
+      if (uploadErr) {
+        if (uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({ error: 'Audio recording exceeds the 2 MB upload limit.' });
+          return;
+        }
+        res.status(400).json({ error: 'Invalid audio upload payload.' });
+        return;
+      }
+
+      if (!req.file || !req.file.buffer) {
+        res.status(400).json({ error: 'Audio file is required.' });
+        return;
+      }
+
+      const rawHint = typeof req.body?.languageHint === 'string' ? req.body.languageHint.trim() : 'auto';
+      const languageHint: SttLanguageHint =
+        rawHint === 'en' || rawHint === 'hi' || rawHint === 'hinglish' || rawHint === 'auto'
+          ? rawHint
+          : 'auto';
+
+      try {
+        const business = getActiveBusiness();
+        const result = await transcribeWithSarvam(
+          req.file.buffer,
+          languageHint,
+          business.supportedLanguages
+        );
+        res.json(result);
+      } catch (err) {
+        if (err instanceof VoiceServiceError) {
+          res.status(err.statusCode).json({ error: err.message });
+          return;
+        }
+        res.status(502).json({ error: 'Unable to transcribe audio right now.' });
+      }
+    });
+  });
+
+  router.post('/voice/synthesize', async (req, res) => {
+    const rawText = req.body?.text;
+    const rawLang = req.body?.language as SupportedLanguage | undefined;
+
+    if (!isNonEmptyString(rawText) || rawText.trim().length > 2500) {
+      res.status(400).json({ error: 'Text to synthesize is required (max 2500 characters).' });
+      return;
+    }
+
+    const language: SupportedLanguage =
+      rawLang && VALID_LANGUAGES.has(rawLang) ? rawLang : 'en';
+
+    try {
+      const result = await synthesizeWithSarvam(rawText, language);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof VoiceServiceError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to synthesize voice response right now.' });
+    }
+  });
 
   router.get('/health', (_req, res) => {
     try {

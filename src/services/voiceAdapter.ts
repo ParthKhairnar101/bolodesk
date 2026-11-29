@@ -1,46 +1,24 @@
 import type { SupportedLanguage } from '../types';
 
-/**
- * Architectural contracts for Stage 2 voice recording, speech-to-text (ASR),
- * and text-to-speech (TTS) integration (e.g., Sarvam AI / Web Audio MediaRecorder).
- *
- * Foundation Stage Policy:
- * - Never simulate a successful audio recording or fake a speech transcription.
- * - Expose honest hardware/browser capability inspection and clear integration hooks.
- */
+export const MAX_RECORDING_SECONDS = 25;
+export const TARGET_SAMPLE_RATE = 16000;
 
 export type VoicePipelineStage =
-  | 'text_demo_active'
-  | 'microphone_ready'
+  | 'voice_ready'
   | 'microphone_unavailable';
 
 export interface VoiceCaptureCapabilities {
   hasMediaDevices: boolean;
   hasMediaRecorder: boolean;
-  hasBrowserSpeechApi: boolean;
   stage: VoicePipelineStage;
   notice: string;
 }
 
-export interface SpeechRecognitionResult {
-  transcript: string;
-  detectedLanguage: SupportedLanguage;
-  confidence: number;
-  provider: string;
-}
-
-export interface SpeechRecognitionAdapter {
-  readonly providerName: string;
-  readonly isConnected: boolean;
-  startRecording(languageHint: SupportedLanguage): Promise<void>;
-  stopAndTranscribe(): Promise<SpeechRecognitionResult>;
-}
-
-export interface TextToSpeechAdapter {
-  readonly providerName: string;
-  readonly isConnected: boolean;
-  speak(text: string, language: SupportedLanguage): Promise<void>;
-  stop(): void;
+export interface RecordedWavResult {
+  wavBlob: Blob;
+  durationSeconds: number;
+  sampleRate: number;
+  channels: number;
 }
 
 export function inspectBrowserVoiceCapabilities(): VoiceCaptureCapabilities {
@@ -48,46 +26,184 @@ export function inspectBrowserVoiceCapabilities(): VoiceCaptureCapabilities {
     return {
       hasMediaDevices: false,
       hasMediaRecorder: false,
-      hasBrowserSpeechApi: false,
       stage: 'microphone_unavailable',
-      notice: 'Audio capture checks run only in the browser.',
+      notice: 'Microphone capture is only available in the browser.',
     };
   }
 
-  const hasMediaDevices = Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function');
+  const hasMediaDevices = Boolean(
+    navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function'
+  );
   const hasMediaRecorder = typeof window.MediaRecorder !== 'undefined';
-  const win = window as unknown as Record<string, unknown>;
-  const hasBrowserSpeechApi = Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
 
   return {
     hasMediaDevices,
     hasMediaRecorder,
-    hasBrowserSpeechApi,
-    stage: hasMediaDevices && hasMediaRecorder ? 'text_demo_active' : 'microphone_unavailable',
+    stage: hasMediaDevices && hasMediaRecorder ? 'voice_ready' : 'microphone_unavailable',
     notice:
       hasMediaDevices && hasMediaRecorder
-        ? 'Browser microphone API is supported. Speech recognition provider connects in Stage 2 — use text conversation below for this demo.'
-        : 'Audio recording is unavailable in this browser context. Use the text conversation desk below.',
+        ? 'Browser microphone capture is supported.'
+        : 'Audio recording is unavailable in this browser context. Please use text input below.',
   };
 }
 
-/**
- * Placeholder Stage 2 adapter contract — throws explicitly if invoked before
- * a real speech recognition backend is wired, preventing simulated transcripts.
- */
-export class UnconnectedVoiceAdapter implements SpeechRecognitionAdapter {
-  public readonly providerName = 'Stage 2 Speech Provider (Unconfigured)';
-  public readonly isConnected = false;
+export function pickSupportedRecordingMimeType(): string | undefined {
+  if (typeof window === 'undefined' || typeof window.MediaRecorder === 'undefined') {
+    return undefined;
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+    'audio/ogg',
+  ];
+  for (const mime of candidates) {
+    if (typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(mime)) {
+      return mime;
+    }
+  }
+  return undefined;
+}
 
-  async startRecording(_languageHint: SupportedLanguage): Promise<void> {
-    throw new Error(
-      'Speech recognition provider is not connected yet. Use text input in the foundation release.'
-    );
+export function formatMicrophoneError(err: unknown): string {
+  if (err instanceof DOMException) {
+    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      return 'Microphone permission was denied. Allow microphone access in your browser settings or type your message below.';
+    }
+    if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+      return 'No microphone was found on this device. Connect a microphone or use text input below.';
+    }
+    if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
+      return 'Your microphone is currently busy in another application.';
+    }
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return 'Unable to access the microphone. Please use text input below.';
+}
+
+function encodeMono16BitWav(samples: Float32Array, sampleRate: number): ArrayBuffer {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = samples.length * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM fmt chunk length
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  let offset = 44;
+  for (let i = 0; i < samples.length; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+    offset += 2;
   }
 
-  async stopAndTranscribe(): Promise<SpeechRecognitionResult> {
-    throw new Error(
-      'Speech transcription is not connected yet. No simulated transcripts are generated.'
-    );
+  return buffer;
+}
+
+export async function convertBlobToMono16kWav(blob: Blob): Promise<RecordedWavResult> {
+  if (!blob || blob.size === 0) {
+    throw new Error('Recorded audio is empty. Please try recording again.');
   }
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+
+  if (!AudioCtx) {
+    throw new Error('Web Audio decoding is not supported in this browser.');
+  }
+
+  const audioCtx = new AudioCtx();
+  try {
+    const arrayBuffer = await blob.arrayBuffer();
+    if (arrayBuffer.byteLength === 0) {
+      throw new Error('Recorded audio buffer is empty.');
+    }
+
+    const decoded = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+    const durationSeconds = decoded.duration;
+
+    if (!Number.isFinite(durationSeconds) || durationSeconds < 0.35) {
+      throw new Error('Recording was too short. Please speak for at least 1 second.');
+    }
+    if (durationSeconds > 28) {
+      throw new Error('Recording exceeded maximum synchronous duration (25 seconds).');
+    }
+
+    const targetLength = Math.max(1, Math.ceil(durationSeconds * TARGET_SAMPLE_RATE));
+    const offlineCtx = new OfflineAudioContext(1, targetLength, TARGET_SAMPLE_RATE);
+    const source = offlineCtx.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offlineCtx.destination);
+    source.start(0);
+
+    const rendered = await offlineCtx.startRendering();
+    const channelData = rendered.getChannelData(0);
+
+    let peak = 0;
+    for (let i = 0; i < channelData.length; i += 1) {
+      const abs = Math.abs(channelData[i]);
+      if (abs > peak) peak = abs;
+    }
+
+    if (peak < 0.0015) {
+      throw new Error(
+        'No clear sound was captured. Check that your microphone is unmuted and try again.'
+      );
+    }
+
+    const wavBuffer = encodeMono16BitWav(channelData, TARGET_SAMPLE_RATE);
+    const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+
+    if (wavBlob.size <= 44 || wavBlob.size > 2 * 1024 * 1024) {
+      throw new Error('Converted WAV recording size is invalid.');
+    }
+
+    return {
+      wavBlob,
+      durationSeconds: Number(durationSeconds.toFixed(2)),
+      sampleRate: TARGET_SAMPLE_RATE,
+      channels: 1,
+    };
+  } finally {
+    await audioCtx.close().catch(() => {});
+  }
+}
+
+export function base64AudioToBlob(audioBase64: string, mimeType = 'audio/wav'): Blob {
+  const binary = atob(audioBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
+
+export function mapLanguageToDisplayLabel(lang: SupportedLanguage): string {
+  if (lang === 'hi') return 'हिन्दी';
+  if (lang === 'hinglish') return 'Hinglish';
+  return 'English';
 }

@@ -1,37 +1,62 @@
 # BoloDesk
 
-BoloDesk is a configurable, voice-first multilingual business front desk designed for Indian small businesses. It enables business owners to define their services, hours, FAQs, request workflows, and escalation rules without hardcoding business logic—while giving customers a natural conversational experience in **English**, **हिन्दी (Hindi)**, and **Hinglish**.
+BoloDesk is a configurable, turn-based voice-first multilingual business front desk designed for Indian small businesses. It enables business owners to define their services, hours, FAQs, request workflows, and escalation rules without hardcoding business logic—while giving customers a natural conversational experience in **English**, **हिन्दी (Hindi)**, and **Hinglish**.
 
 ---
 
 ## Architecture Overview
 
-BoloDesk separates configuration, workflow execution, and storage into three clean layers:
+BoloDesk separates configuration, voice processing, workflow execution, and storage into clean layers:
 
 1. **Frontend (`src/`)**: React 19, TypeScript, and Tailwind CSS v4 unified across three interfaces:
-   - **Customer Voice Desk** (`src/components/CustomerVoiceDeskView.tsx`): Text-based conversational front desk with automatic and manual mid-conversation language switching (`English`, `हिन्दी`, `Hinglish`), live structured field collection, review/confirm card, human escalation button, and Stage 2 voice-capture contracts (`src/services/voiceAdapter.ts`).
+   - **Customer Voice Desk** (`src/components/CustomerVoiceDeskView.tsx`): Turn-based voice capture (browser `MediaRecorder` → mono 16 kHz PCM WAV conversion via Web Audio `OfflineAudioContext` in `src/services/voiceAdapter.ts`), editable transcript review before submission, automatic spoken assistant responses with manual replay, mid-conversation language switching, live request field collection, review/confirm summary, human escalation, and a visible text-input fallback.
    - **Owner Request Inbox** (`src/components/OwnerInboxView.tsx`): Filterable request management console showing customer details, extracted fields, full conversation transcripts, action timelines, and owner actions (`Approve`, `Reject`, `Request Additional Info`, `Mark for Callback`).
    - **Business Setup** (`src/components/BusinessSetupView.tsx`): Configuration editor for business profile, supported languages, services, operating hours, FAQs, custom request types with required/optional fields, and human intervention rules.
 
-2. **Backend (`server.ts`, `server/`)**: Express REST API + generic request workflow engine:
-   - `server/workflowEngine.ts`: Config-driven conversational state machine (`idle` → `collecting_fields` → `awaiting_confirmation` → `submitted` / `escalated`). Reads directly from the active business configuration in SQLite—no hardcoded clinic or business workflows.
-   - `server/routes.ts`: Validated REST endpoints for business setup, desk sessions, and owner inbox actions.
+2. **Backend (`server.ts`, `server/`)**: Express REST API + Sarvam voice proxy + deterministic workflow engine:
+   - `server/sarvamVoice.ts`: Server-side integration with Sarvam AI synchronous REST APIs (**Saaras v4** `saaras:v4` for speech-to-text and **Bulbul v4 Flash** `bulbul:v4-flash` for text-to-speech), including WAV header/size/duration validation. `SARVAM_API_KEY` stays strictly on the server.
+   - `server/workflowEngine.ts`: Config-driven deterministic conversational state machine (`idle` → `collecting_fields` → `awaiting_confirmation` → `submitted` / `escalated`). Reads directly from the active business configuration in SQLite.
+   - `server/routes.ts`: Validated REST endpoints for voice transcription/synthesis, business setup, desk sessions, and owner inbox actions.
 
 3. **Persistence (`server/db.ts`)**: SQLite via `better-sqlite3` with WAL mode enabled.
    - Automatically initializes tables (`businesses`, `conversations`, `service_requests`) and seeds one realistic sample business (**Arogya Care Dental & Diagnostics**) plus three initial requests on first boot.
-   - Zero external API keys (Gemini, Sarvam, etc.) are required to start or run the application.
+   - The application starts cleanly even when `SARVAM_API_KEY` is absent (voice features show an unconfigured notice while text workflows remain fully operational).
 
 ---
 
-## Quick Start with Docker Compose (Recommended)
+## Voice Capabilities & Limitations
 
-Start BoloDesk with a single command:
+### Supported Voice Languages
+BoloDesk supports turn-based voice input and spoken output for:
+- **English (`en-IN`)**: Transcribed with `saaras:v4` (`mode=transcribe`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=simran_en_customer`, `target_language_code=en-IN`).
+- **Hindi (`hi-IN`)**: Transcribed with `saaras:v4` (`mode=transcribe`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=kavya_hi_conversational`, `target_language_code=hi-IN`).
+- **Hinglish / Code-Mixed (`hi-IN` + English)**: Transcribed with `saaras:v4` (`mode=codemix`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=ishita_enhi_companion`, `target_language_code=hi-IN`, which handles Hindi-English code-mixed text).
 
-```bash
-docker compose up --build
-```
+### Turn-Based Push-to-Talk Limitations
+- **Not real-time streaming / full-duplex**: BoloDesk uses a turn-based push-to-talk interaction model—customers start recording, stop recording, review/edit the transcript, and send it to the desk. It does not perform WebSocket audio streaming or barge-in interruption.
+- **25-second capture limit**: Recordings automatically stop at 25 seconds (matching Sarvam's 30-second synchronous REST speech-to-text limit with a safety margin).
+- **Browser audio & autoplay policies**: Requires browser `MediaDevices` / `MediaRecorder` permission for microphone capture. If a browser blocks automatic audio playback for spoken replies, use the **Listen** button on any assistant message to play or replay it manually.
 
-Then open [http://localhost:3000](http://localhost:3000) in your browser.
+### Text Fallback Behavior
+- A visible text input bar is always available beneath the voice controls.
+- If `SARVAM_API_KEY` is omitted on the server, or if the user denies microphone permission, or if browser audio capture is unavailable, all conversation, request collection, confirmation, and Owner Inbox workflows continue working via text.
+
+---
+
+## Quick Start with Docker Compose
+
+1. Optionally set your Sarvam API key in your shell or `.env` file (never commit real keys):
+   ```bash
+   export SARVAM_API_KEY="your_sarvam_api_key_here"
+   ```
+   *(If `SARVAM_API_KEY` is omitted, BoloDesk still starts and runs in text-only mode.)*
+
+2. Start BoloDesk with one command:
+   ```bash
+   docker compose up --build
+   ```
+
+3. Open [http://localhost:3000](http://localhost:3000) in your browser.
 
 SQLite data is persisted in `./data/bolodesk.db` on your host machine and survives container restarts.
 
@@ -50,9 +75,13 @@ SQLite data is persisted in `./data/bolodesk.db` on your host machine and surviv
    npm install
    ```
 
-2. (Optional) Copy environment template:
+2. Configure environment variables:
    ```bash
    cp .env.example .env
+   ```
+   Edit `.env` and add your server-side key if enabling Sarvam voice:
+   ```env
+   SARVAM_API_KEY=your_sarvam_api_key_here
    ```
 
 3. Start in development mode (Express + Vite middleware on port 3000):
@@ -70,17 +99,12 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ---
 
-## Voice Readiness (Stage 2 Integration Path)
-
-The foundation release implements a complete text-based conversation workflow and prepares clean integration interfaces in `src/services/voiceAdapter.ts`:
-- `SpeechRecognitionAdapter` and `TextToSpeechAdapter` interfaces define the contract for microphone recording and Indian-language ASR/TTS providers (e.g., Sarvam AI or Web Audio capture).
-- Clicking **Voice (Stage 2)** in the Customer Voice Desk inspects real browser `MediaDevices` / `MediaRecorder` support honestly without simulating fake recordings or transcripts.
-
----
-
 ## API Reference
 
 - `GET /api/health` — Server and SQLite health check
+- `GET /api/voice/status` — Voice configuration status (`configured`, model IDs, recording limits; never exposes secrets)
+- `POST /api/voice/transcribe` — Accepts memory-uploaded mono 16 kHz PCM WAV audio (`audio` field, max 2 MB / 28s) and transcribes via Sarvam `saaras:v4`
+- `POST /api/voice/synthesize` — Synthesizes the latest assistant reply via Sarvam `bulbul:v4-flash` and returns base64 WAV audio
 - `GET /api/business` — Fetch active business configuration
 - `PUT /api/business` — Save updated business configuration
 - `POST /api/business/reset-sample` — Restore default sample business data

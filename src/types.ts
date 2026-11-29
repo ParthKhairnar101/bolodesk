@@ -144,3 +144,30 @@ export interface ServiceRequestRecord {
 }
 
 export type ActiveScreen = 'desk' | 'inbox' | 'setup';
+
+export interface VoiceStatus {
+  configured: boolean;
+  provider: string;
+  sttModel: string;
+  ttsModel: string;
+  maxRecordingSeconds: number;
+  supportedLanguages: SupportedLanguage[];
+}
+
+export interface VoiceTranscribeResponse {
+  transcript: string;
+  detectedLanguage: SupportedLanguage;
+  sarvamLanguageCode: string | null;
+  durationSeconds: number;
+  modeUsed: 'transcribe' | 'codemix';
+}
+
+export interface VoiceSynthesizeResponse {
+  audioBase64: string;
+  mimeType: string;
+  language: SupportedLanguage;
+  targetLanguageCode: 'en-IN' | 'hi-IN';
+  speaker: string;
+  model: string;
+}
+

@@ -1,23 +1,37 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
   Clock,
   Edit3,
+  Loader2,
   MessageSquare,
   Mic,
   PhoneForwarded,
+  RotateCcw,
   Send,
+  Square,
   UserCheck,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { inspectBrowserVoiceCapabilities, type VoiceCaptureCapabilities } from '../services/voiceAdapter';
+import {
+  base64AudioToBlob,
+  convertBlobToMono16kWav,
+  formatMicrophoneError,
+  inspectBrowserVoiceCapabilities,
+  MAX_RECORDING_SECONDS,
+  pickSupportedRecordingMimeType,
+} from '../services/voiceAdapter';
 import type {
   ActiveScreen,
   BusinessConfig,
+  ChatMessage,
   ConversationSession,
   ServiceRequestRecord,
   SupportedLanguage,
+  VoiceStatus,
 } from '../types';
 
 interface CustomerVoiceDeskViewProps {
@@ -43,6 +57,12 @@ function formatTime(iso: string): string {
   }
 }
 
+function formatTimer(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export function CustomerVoiceDeskView({
   business,
   session,
@@ -54,15 +74,99 @@ export function CustomerVoiceDeskView({
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [showVoiceNotice, setShowVoiceNotice] = useState(false);
-  const [voiceCaps, setVoiceCaps] = useState<VoiceCaptureCapabilities | null>(null);
   const [editingFields, setEditingFields] = useState(false);
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
+
+  // Sarvam voice status & capture state
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
+  const [voiceStatusLoaded, setVoiceStatusLoaded] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+
+  // Transcript review before sending
+  const [pendingTranscript, setPendingTranscript] = useState<{
+    text: string;
+    detectedLanguage: SupportedLanguage;
+    durationSeconds: number;
+    modeUsed: 'transcribe' | 'codemix';
+  } | null>(null);
+
+  // Speech synthesis & playback state
+  const [autoSpeak, setAutoSpeak] = useState(true);
+  const [synthesizingMsgId, setSynthesizingMsgId] = useState<string | null>(null);
+  const [playingMsgId, setPlayingMsgId] = useState<string | null>(null);
+  const [autoplayBlockedMsgId, setAutoplayBlockedMsgId] = useState<string | null>(null);
+
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const isMountedRef = useRef(true);
+
+  const stopStreamTracks = useCallback(() => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
+  const stopAudioPlayback = useCallback(() => {
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      audioElRef.current.currentTime = 0;
+      audioElRef.current = null;
+    }
+    setPlayingMsgId(null);
+  }, []);
+
+  const clearAudioCache = useCallback(() => {
+    stopAudioPlayback();
+    audioCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
+    audioCacheRef.current.clear();
+  }, [stopAudioPlayback]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    api
+      .getVoiceStatus()
+      .then((status) => {
+        if (isMountedRef.current) {
+          setVoiceStatus(status);
+          setVoiceStatusLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (isMountedRef.current) {
+          setVoiceStatusLoaded(true);
+        }
+      });
+
+    return () => {
+      isMountedRef.current = false;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore stop errors during unmount
+        }
+      }
+      stopStreamTracks();
+      clearAudioCache();
+    };
+  }, [clearAudioCache, stopStreamTracks]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [session?.messages.length]);
+  }, [session?.messages.length, pendingTranscript]);
 
   const activeRequestType = useMemo(() => {
     if (!session?.activeRequestTypeId) return null;
@@ -105,21 +209,114 @@ export function CustomerVoiceDeskView({
     return prompts.slice(0, 4);
   }, [business]);
 
+  const playAudioUrl = useCallback(
+    async (msgId: string, audioUrl: string) => {
+      stopAudioPlayback();
+      const audio = new Audio(audioUrl);
+      audioElRef.current = audio;
+
+      audio.onended = () => {
+        if (isMountedRef.current) {
+          setPlayingMsgId(null);
+        }
+      };
+      audio.onerror = () => {
+        if (isMountedRef.current) {
+          setPlayingMsgId(null);
+          setVoiceError('Unable to play synthesized audio in this browser.');
+        }
+      };
+
+      try {
+        setPlayingMsgId(msgId);
+        setAutoplayBlockedMsgId(null);
+        await audio.play();
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        setPlayingMsgId(null);
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          setAutoplayBlockedMsgId(msgId);
+        } else {
+          setVoiceError('Audio playback was blocked or failed. Click Listen to replay.');
+        }
+      }
+    },
+    [stopAudioPlayback]
+  );
+
+  const speakAssistantMessage = useCallback(
+    async (msg: ChatMessage, forcePlay = false) => {
+      if (!voiceStatus?.configured) return;
+      if (!forcePlay && !autoSpeak) return;
+
+      if (playingMsgId === msg.id) {
+        stopAudioPlayback();
+        return;
+      }
+
+      const cachedUrl = audioCacheRef.current.get(msg.id);
+      if (cachedUrl) {
+        await playAudioUrl(msg.id, cachedUrl);
+        return;
+      }
+
+      setSynthesizingMsgId(msg.id);
+      setVoiceError(null);
+      try {
+        const res = await api.synthesizeSpeech(msg.content, msg.language);
+        if (!isMountedRef.current) return;
+        const blob = base64AudioToBlob(res.audioBase64, res.mimeType);
+        const url = URL.createObjectURL(blob);
+        audioCacheRef.current.set(msg.id, url);
+        await playAudioUrl(msg.id, url);
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        setVoiceError(
+          err instanceof Error ? err.message : 'Unable to generate spoken response.'
+        );
+      } finally {
+        if (isMountedRef.current) {
+          setSynthesizingMsgId(null);
+        }
+      }
+    },
+    [autoSpeak, playAudioUrl, playingMsgId, stopAudioPlayback, voiceStatus?.configured]
+  );
+
   const handleSend = async (
     textToSend: string,
-    options?: { requestTypeId?: string; action?: 'confirm' | 'cancel' }
+    options?: {
+      requestTypeId?: string;
+      action?: 'confirm' | 'cancel';
+      fromVoice?: boolean;
+    }
   ) => {
-    if (!session || !textToSend.trim() || sending) return;
+    if (!session || !textToSend.trim() || sending || isTranscribing || isRecording) return;
     setSending(true);
     setErrorMsg(null);
+    setVoiceError(null);
     try {
-      const res = await api.sendMessage(session.id, textToSend.trim(), options);
+      const res = await api.sendMessage(session.id, textToSend.trim(), {
+        requestTypeId: options?.requestTypeId,
+        action: options?.action,
+      });
       onSessionChange(res.session);
       if (res.request) {
         onRequestCreated(res.request);
       }
-      if (!options?.action && !options?.requestTypeId) {
+      if (options?.fromVoice) {
+        setPendingTranscript(null);
+      } else if (!options?.action && !options?.requestTypeId) {
         setInputText('');
+      }
+
+      // Speak ONLY the latest assistant response in its actual detected language
+      const latestAssistant = [...res.session.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+
+      if (latestAssistant && voiceStatus?.configured && autoSpeak) {
+        speakAssistantMessage(latestAssistant, false).catch(() => {});
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
@@ -128,13 +325,159 @@ export function CustomerVoiceDeskView({
     }
   };
 
+  const stopRecording = useCallback(() => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        stopStreamTracks();
+        setIsRecording(false);
+      }
+    } else {
+      stopStreamTracks();
+      setIsRecording(false);
+    }
+  }, [stopStreamTracks]);
+
+  const startRecording = async () => {
+    if (!session || sending || isTranscribing || isRecording) return;
+    setVoiceError(null);
+    setErrorMsg(null);
+
+    if (!voiceStatus?.configured) {
+      setVoiceError(
+        'Voice input is unconfigured. Set SARVAM_API_KEY on the server or type below.'
+      );
+      return;
+    }
+
+    const caps = inspectBrowserVoiceCapabilities();
+    if (!caps.hasMediaDevices || !caps.hasMediaRecorder) {
+      setVoiceError(caps.notice);
+      return;
+    }
+
+    stopAudioPlayback();
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+      });
+    } catch (err) {
+      setVoiceError(formatMicrophoneError(err));
+      return;
+    }
+
+    mediaStreamRef.current = stream;
+    audioChunksRef.current = [];
+
+    const mimeType = pickSupportedRecordingMimeType();
+    let recorder: MediaRecorder;
+    try {
+      recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    } catch {
+      stopStreamTracks();
+      setVoiceError('Unable to initialize audio recorder in this browser.');
+      return;
+    }
+
+    mediaRecorderRef.current = recorder;
+
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) {
+        audioChunksRef.current.push(event.data);
+      }
+    };
+
+    recorder.onerror = () => {
+      stopStreamTracks();
+      if (isMountedRef.current) {
+        setIsRecording(false);
+        setVoiceError('Audio recording encountered an unexpected browser error.');
+      }
+    };
+
+    recorder.onstop = async () => {
+      stopStreamTracks();
+      if (!isMountedRef.current) return;
+
+      setIsRecording(false);
+      setRecordingSeconds(0);
+
+      const recordedBlob = new Blob(audioChunksRef.current, {
+        type: recorder.mimeType || 'audio/webm',
+      });
+      audioChunksRef.current = [];
+
+      if (recordedBlob.size === 0) {
+        setVoiceError('No audio was captured. Please hold the mic and speak clearly.');
+        return;
+      }
+
+      setIsTranscribing(true);
+      try {
+        const wavResult = await convertBlobToMono16kWav(recordedBlob);
+        const hint = business.supportedLanguages.includes('hinglish')
+          ? 'hinglish'
+          : session.language;
+        const sttRes = await api.transcribeAudio(wavResult.wavBlob, hint);
+        if (!isMountedRef.current) return;
+
+        setPendingTranscript({
+          text: sttRes.transcript,
+          detectedLanguage: sttRes.detectedLanguage,
+          durationSeconds: sttRes.durationSeconds,
+          modeUsed: sttRes.modeUsed,
+        });
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        setVoiceError(err instanceof Error ? err.message : 'Unable to transcribe recording.');
+      } finally {
+        if (isMountedRef.current) {
+          setIsTranscribing(false);
+        }
+      }
+    };
+
+    setRecordingSeconds(0);
+    setIsRecording(true);
+    recorder.start(250);
+
+    const maxSec = voiceStatus?.maxRecordingSeconds || MAX_RECORDING_SECONDS;
+    recordTimerRef.current = window.setInterval(() => {
+      setRecordingSeconds((prev) => {
+        const next = prev + 1;
+        if (next >= maxSec) {
+          stopRecording();
+        }
+        return next;
+      });
+    }, 1000);
+  };
+
   const handleLanguageSwitch = async (lang: SupportedLanguage) => {
-    if (!session || sending || session.language === lang) return;
+    if (!session || sending || isRecording || session.language === lang) return;
     setSending(true);
     setErrorMsg(null);
     try {
       const res = await api.switchLanguage(session.id, lang);
       onSessionChange(res.session);
+      const latestAssistant = [...res.session.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+      if (latestAssistant && voiceStatus?.configured && autoSpeak) {
+        speakAssistantMessage(latestAssistant, false).catch(() => {});
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to switch language.');
     } finally {
@@ -143,7 +486,7 @@ export function CustomerVoiceDeskView({
   };
 
   const handleEscalate = async () => {
-    if (!session || sending) return;
+    if (!session || sending || isRecording) return;
     setSending(true);
     setErrorMsg(null);
     try {
@@ -155,6 +498,12 @@ export function CustomerVoiceDeskView({
       if (res.request) {
         onRequestCreated(res.request);
       }
+      const latestAssistant = [...res.session.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+      if (latestAssistant && voiceStatus?.configured && autoSpeak) {
+        speakAssistantMessage(latestAssistant, false).catch(() => {});
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to request human assistance.');
     } finally {
@@ -162,10 +511,12 @@ export function CustomerVoiceDeskView({
     }
   };
 
-  const handleVoiceButtonClick = () => {
-    const caps = inspectBrowserVoiceCapabilities();
-    setVoiceCaps(caps);
-    setShowVoiceNotice((prev) => !prev);
+  const handleResetChat = async () => {
+    clearAudioCache();
+    setPendingTranscript(null);
+    setVoiceError(null);
+    setErrorMsg(null);
+    await onStartNewConversation(session?.language);
   };
 
   const handleOpenEditFields = () => {
@@ -198,6 +549,9 @@ export function CustomerVoiceDeskView({
       </div>
     );
   }
+
+  const maxSec = voiceStatus?.maxRecordingSeconds || MAX_RECORDING_SECONDS;
+  const voiceConfigured = Boolean(voiceStatus?.configured);
 
   return (
     <div className="max-w-[1360px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
@@ -233,7 +587,7 @@ export function CustomerVoiceDeskView({
                 <button
                   key={lang}
                   type="button"
-                  disabled={sending}
+                  disabled={sending || isRecording}
                   onClick={() => handleLanguageSwitch(lang)}
                   className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
@@ -250,7 +604,7 @@ export function CustomerVoiceDeskView({
           {business.escalationRules.allowCustomerEscalation && session.state !== 'escalated' && (
             <button
               type="button"
-              disabled={sending}
+              disabled={sending || isRecording}
               onClick={handleEscalate}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#0F766E] hover:text-[#0F766E] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -265,25 +619,66 @@ export function CustomerVoiceDeskView({
       <div className="mt-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Conversational Interface */}
         <section
-          aria-label="Customer conversation"
-          className="lg:col-span-7 bg-white border border-[#E6E1D6] rounded-xl flex flex-col min-h-[580px] max-h-[760px]"
+          aria-label="Customer voice and text conversation"
+          className="lg:col-span-7 bg-white border border-[#E6E1D6] rounded-xl flex flex-col min-h-[620px] max-h-[820px]"
         >
           {/* Thread Subheader */}
-          <div className="px-5 py-3.5 border-b border-[#E6E1D6] flex items-center justify-between gap-4">
+          <div className="px-5 py-3.5 border-b border-[#E6E1D6] flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-2 text-xs text-[#4B5553]">
               <MessageSquare className="w-4 h-4 text-[#0F766E]" aria-hidden="true" />
-              <span className="font-medium text-[#161B1A]">Text Conversation Desk</span>
+              <span className="font-medium text-[#161B1A]">Customer Voice Desk</span>
               <span aria-hidden="true">·</span>
-              <span>Active language: {LANGUAGE_LABELS[session.language]}</span>
+              <span>Language: {LANGUAGE_LABELS[session.language]}</span>
+              {voiceStatusLoaded && !voiceConfigured && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#B45309]">Voice unconfigured (text active)</span>
+                </>
+              )}
             </div>
-            <button
-              type="button"
-              onClick={() => onStartNewConversation(session.language)}
-              className="text-xs font-medium text-[#0F766E] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Reset Chat
-            </button>
+
+            <div className="flex items-center gap-4 shrink-0">
+              {voiceConfigured && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (autoSpeak) stopAudioPlayback();
+                    setAutoSpeak((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5553] hover:text-[#0F766E] cursor-pointer"
+                >
+                  {autoSpeak ? (
+                    <>
+                      <Volume2 className="w-3.5 h-3.5 text-[#0F766E]" aria-hidden="true" />
+                      <span>Auto-Speak On</span>
+                    </>
+                  ) : (
+                    <>
+                      <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Auto-Speak Off</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleResetChat}
+                className="text-xs font-medium text-[#0F766E] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Reset Chat
+              </button>
+            </div>
           </div>
+
+          {/* Unconfigured Notice */}
+          {voiceStatusLoaded && !voiceConfigured && (
+            <div className="px-5 py-2.5 bg-[#FFFBEB] border-b border-[#FDE68A] text-xs text-[#92400E]">
+              Sarvam voice input and spoken replies are unconfigured because{' '}
+              <span className="font-mono">SARVAM_API_KEY</span> is not set on the server. All
+              text workflows remain active.
+            </div>
+          )}
 
           {/* Quick-Start Sample Prompts */}
           <div className="px-5 py-3 bg-[#FAF8F4] border-b border-[#E6E1D6] flex flex-wrap items-center gap-2">
@@ -292,7 +687,7 @@ export function CustomerVoiceDeskView({
               <button
                 key={p.label}
                 type="button"
-                disabled={sending}
+                disabled={sending || isRecording || isTranscribing}
                 onClick={() => handleSend(p.text)}
                 className="px-2.5 py-1 text-xs text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#0F766E] hover:text-[#0F766E] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
@@ -306,6 +701,11 @@ export function CustomerVoiceDeskView({
             {session.messages.map((msg) => {
               const isCustomer = msg.role === 'customer';
               const isOwner = msg.role === 'owner';
+              const isAssistant = msg.role === 'assistant';
+              const isPlaying = playingMsgId === msg.id;
+              const isSynthesizing = synthesizingMsgId === msg.id;
+              const isAutoplayBlocked = autoplayBlockedMsgId === msg.id;
+
               return (
                 <div
                   key={msg.id}
@@ -322,7 +722,7 @@ export function CustomerVoiceDeskView({
                   >
                     {msg.content}
                   </div>
-                  <div className="mt-1 px-1 text-[11px] text-[#727B78] flex items-center gap-1.5 tabular-nums">
+                  <div className="mt-1 px-1 text-[11px] text-[#727B78] flex flex-wrap items-center gap-2 tabular-nums">
                     <span>
                       {isCustomer ? 'Customer' : isOwner ? 'Business Owner' : 'Front Desk'}
                     </span>
@@ -330,6 +730,35 @@ export function CustomerVoiceDeskView({
                     <span>{LANGUAGE_LABELS[msg.language]}</span>
                     <span aria-hidden="true">·</span>
                     <span>{formatTime(msg.timestamp)}</span>
+
+                    {isAssistant && voiceConfigured && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          disabled={isSynthesizing}
+                          onClick={() => speakAssistantMessage(msg, true)}
+                          className="inline-flex items-center gap-1 font-medium text-[#0F766E] hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {isSynthesizing ? (
+                            <>
+                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                              <span>Generating audio…</span>
+                            </>
+                          ) : isPlaying ? (
+                            <>
+                              <Square className="w-3 h-3" aria-hidden="true" />
+                              <span>Stop</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3 h-3" aria-hidden="true" />
+                              <span>{isAutoplayBlocked ? 'Listen (Blocked Autoplay)' : 'Listen'}</span>
+                            </>
+                          )}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               );
@@ -346,7 +775,7 @@ export function CustomerVoiceDeskView({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={sending}
+                  disabled={sending || isRecording}
                   onClick={() => handleSend('Cancel', { action: 'cancel' })}
                   className="px-3 py-1.5 text-xs font-medium text-[#4B5553] bg-white border border-[#E6E1D6] hover:text-[#161B1A] rounded-lg cursor-pointer"
                 >
@@ -354,7 +783,7 @@ export function CustomerVoiceDeskView({
                 </button>
                 <button
                   type="button"
-                  disabled={sending}
+                  disabled={sending || isRecording}
                   onClick={() => handleSend('Confirm', { action: 'confirm' })}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg cursor-pointer"
                 >
@@ -365,79 +794,155 @@ export function CustomerVoiceDeskView({
             </div>
           )}
 
-          {/* Stage 2 Voice Readiness Notice (Honest, zero fake recording) */}
-          {showVoiceNotice && voiceCaps && (
-            <div className="px-5 py-3 bg-[#F3EFE7] border-t border-[#E6E1D6] flex items-start justify-between gap-3">
-              <div className="text-xs text-[#4B5553] space-y-0.5">
-                <p className="font-medium text-[#161B1A]">
-                  Voice Capture Readiness (Stage 2 Integration Point)
-                </p>
-                <p>{voiceCaps.notice}</p>
+          {/* Transcript Review & Correction Panel */}
+          {pendingTranscript && (
+            <div className="px-5 py-4 bg-[#F0FDFA] border-t border-[#CCFBF1] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-[#115E59]">
+                  Review & Edit Transcript Before Sending
+                </span>
+                <span className="text-[#4B5553] tabular-nums">
+                  Detected: {LANGUAGE_LABELS[pendingTranscript.detectedLanguage]} ·{' '}
+                  {pendingTranscript.durationSeconds}s
+                </span>
+              </div>
+              <textarea
+                rows={2}
+                value={pendingTranscript.text}
+                onChange={(e) =>
+                  setPendingTranscript((prev) =>
+                    prev ? { ...prev, text: e.target.value } : null
+                  )
+                }
+                disabled={sending}
+                className="w-full px-3 py-2 text-sm bg-white border border-[#CCFBF1] rounded-lg text-[#161B1A] focus:outline-none focus:border-[#0F766E]"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={() => setPendingTranscript(null)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#4B5553] bg-white border border-[#E6E1D6] hover:text-[#161B1A] rounded-lg cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  Discard & Re-record
+                </button>
+                <button
+                  type="button"
+                  disabled={sending || !pendingTranscript.text.trim()}
+                  onClick={() => handleSend(pendingTranscript.text, { fromVoice: true })}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-45 rounded-lg cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                  {sending ? 'Sending…' : 'Send Transcript'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Voice / API Error Banner */}
+          {(voiceError || errorMsg) && (
+            <div className="px-5 py-2.5 bg-[#FEF2F2] border-t border-[#FECACA] text-xs text-[#B91C1C] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{voiceError || errorMsg}</span>
               </div>
               <button
                 type="button"
-                onClick={() => setShowVoiceNotice(false)}
-                className="text-xs font-medium text-[#0F766E] hover:underline shrink-0 cursor-pointer"
+                onClick={() => {
+                  setVoiceError(null);
+                  setErrorMsg(null);
+                }}
+                className="text-[11px] font-medium underline shrink-0 cursor-pointer"
               >
                 Dismiss
               </button>
             </div>
           )}
 
-          {errorMsg && (
-            <div className="px-5 py-2.5 bg-[#FEF2F2] border-t border-[#FECACA] text-xs text-[#B91C1C] flex items-center gap-2">
-              <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>{errorMsg}</span>
+          {/* Primary Voice Control + Text Fallback */}
+          <div className="p-4 border-t border-[#E6E1D6] space-y-3">
+            {/* Primary Voice Capture Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {isRecording ? (
+                <button
+                  type="button"
+                  onClick={stopRecording}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg transition-colors cursor-pointer"
+                >
+                  <Square className="w-4 h-4" aria-hidden="true" />
+                  <span>Stop Recording</span>
+                  <span className="font-mono text-xs tabular-nums ml-1">
+                    {formatTimer(recordingSeconds)} / {formatTimer(maxSec)}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!voiceConfigured || sending || isTranscribing}
+                  onClick={startRecording}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
+                >
+                  {isTranscribing ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      <span>Transcribing with Sarvam…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="w-4 h-4" aria-hidden="true" />
+                      <span>
+                        {voiceConfigured ? 'Start Voice Input' : 'Voice Unconfigured'}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              <span className="text-xs text-[#727B78] tabular-nums">
+                {isRecording
+                  ? 'Listening… speak in English, Hindi, or Hinglish (25s max)'
+                  : isTranscribing
+                    ? 'Converting to 16 kHz mono WAV & transcribing…'
+                    : voiceConfigured
+                      ? `Turn-based push-to-talk · ${maxSec}s max · Transcript reviewed before send`
+                      : 'Text input active below'}
+              </span>
             </div>
-          )}
 
-          {/* Composer */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleSend(inputText);
-            }}
-            className="p-4 border-t border-[#E6E1D6] flex items-center gap-2.5"
-          >
-            <button
-              type="button"
-              onClick={handleVoiceButtonClick}
-              title="Voice input architecture ready for Stage 2 speech recognition"
-              aria-label="Inspect voice capture readiness"
-              className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium rounded-lg border transition-colors shrink-0 cursor-pointer ${
-                showVoiceNotice
-                  ? 'bg-[#F3EFE7] border-[#0F766E] text-[#0F766E]'
-                  : 'bg-[#FAF8F4] border-[#E6E1D6] text-[#4B5553] hover:text-[#161B1A]'
-              }`}
+            {/* Text Input Fallback */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSend(inputText);
+              }}
+              className="flex items-center gap-2.5"
             >
-              <Mic className="w-4 h-4" aria-hidden="true" />
-              <span className="hidden sm:inline">Voice (Stage 2)</span>
-            </button>
+              <input
+                type="text"
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                disabled={sending || isRecording || isTranscribing}
+                placeholder={
+                  session.language === 'hi'
+                    ? 'या यहाँ टाइप करें (हिन्दी, English, या Hinglish)…'
+                    : session.language === 'hinglish'
+                      ? 'Ya yahan type karein (English, Hindi, ya Hinglish)…'
+                      : 'Or type your message in English, Hindi, or Hinglish…'
+                }
+                className="flex-1 min-w-0 px-3.5 py-2 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg text-[#161B1A] placeholder:text-[#727B78] focus:outline-none focus:border-[#0F766E]"
+              />
 
-            <input
-              type="text"
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              disabled={sending}
-              placeholder={
-                session.language === 'hi'
-                  ? 'अपना प्रश्न या अनुरोध यहाँ लिखें…'
-                  : session.language === 'hinglish'
-                    ? 'Apna sawal ya appointment request yahan likhein…'
-                    : 'Type a question, request, or reply in English, Hindi, or Hinglish…'
-              }
-              className="flex-1 min-w-0 px-3.5 py-2.5 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg text-[#161B1A] placeholder:text-[#727B78] focus:outline-none focus:border-[#0F766E]"
-            />
-
-            <button
-              type="submit"
-              disabled={sending || !inputText.trim()}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-45 rounded-lg transition-colors shrink-0 cursor-pointer"
-            >
-              <Send className="w-4 h-4" aria-hidden="true" />
-              <span>Send</span>
-            </button>
-          </form>
+              <button
+                type="submit"
+                disabled={sending || isRecording || isTranscribing || !inputText.trim()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-[#161B1A] bg-[#FAF8F4] border border-[#E6E1D6] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-45 rounded-lg transition-colors shrink-0 cursor-pointer"
+              >
+                <Send className="w-4 h-4" aria-hidden="true" />
+                <span>Send Text</span>
+              </button>
+            </form>
+          </div>
         </section>
 
         {/* Right: Structured Request Workflow & Business Reference */}
@@ -462,7 +967,7 @@ export function CustomerVoiceDeskView({
                       ? `Reference ${session.linkedRequestId} is now saved in the Owner Request Inbox.`
                       : activeRequestType
                         ? activeRequestType.description
-                        : 'Select a configured request workflow below or ask a question in the chat.'}
+                        : 'Speak or select a configured request workflow below.'}
                 </p>
               </div>
 
@@ -487,7 +992,7 @@ export function CustomerVoiceDeskView({
                   <button
                     key={rt.id}
                     type="button"
-                    disabled={sending}
+                    disabled={sending || isRecording || isTranscribing}
                     onClick={() =>
                       handleSend(`I would like to start ${rt.name}`, { requestTypeId: rt.id })
                     }
@@ -629,7 +1134,7 @@ export function CustomerVoiceDeskView({
                 <div className="flex items-center justify-between gap-3">
                   <button
                     type="button"
-                    onClick={() => onStartNewConversation(session.language)}
+                    onClick={handleResetChat}
                     className="text-xs font-medium text-[#4B5553] hover:text-[#161B1A] cursor-pointer"
                   >
                     Start Another Conversation
