@@ -336,7 +336,7 @@ export async function synthesizeWithSarvam(
       },
       body: JSON.stringify({
         text,
-        target_language_code: voiceConfig.targetLanguageCode,
+        language_code: voiceConfig.targetLanguageCode,
         model: 'bulbul:v4-flash',
         speaker: voiceConfig.speaker,
         pace: 1.0,
