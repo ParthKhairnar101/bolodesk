@@ -28,9 +28,9 @@ BoloDesk separates configuration, voice processing, workflow execution, and stor
 
 ### Supported Voice Languages
 BoloDesk supports turn-based voice input and spoken output for:
-- **English (`en-IN`)**: Transcribed with `saaras:v4` (`mode=transcribe`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=simran_en_customer`, `target_language_code=en-IN`).
-- **Hindi (`hi-IN`)**: Transcribed with `saaras:v4` (`mode=transcribe`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=kavya_hi_conversational`, `target_language_code=hi-IN`).
-- **Hinglish / Code-Mixed (`hi-IN` + English)**: Transcribed with `saaras:v4` (`mode=codemix`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=ishita_enhi_companion`, `target_language_code=hi-IN`, which handles Hindi-English code-mixed text).
+- **English (`en-IN`)**: Transcribed with `saaras:v4` (`mode=transcribe`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=simran_en_customer`, `language_code=en-IN`).
+- **Hindi (`hi-IN`)**: Transcribed with `saaras:v4` (`mode=transcribe`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=kavya_hi_conversational`, `language_code=hi-IN`).
+- **Hinglish / Code-Mixed (`hi-IN` + English)**: Transcribed with `saaras:v4` (`mode=codemix`, `language_code=unknown`) and spoken with `bulbul:v4-flash` (`speaker=ishita_enhi_companion`, `language_code=hi-IN`, which handles Hindi-English code-mixed text).
 
 ### Turn-Based Push-to-Talk Limitations
 - **Not real-time streaming / full-duplex**: BoloDesk uses a turn-based push-to-talk interaction model—customers start recording, stop recording, review/edit the transcript, and send it to the desk. It does not perform WebSocket audio streaming or barge-in interruption.

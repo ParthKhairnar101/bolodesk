@@ -110,7 +110,7 @@ export function createInitialGreeting(
 ): string {
   const firstReq = business.requestTypes[0]?.name || 'service request';
   if (language === 'hi') {
-    return `नमस्ते! ${business.name} में आपका स्वागत है। मैं आपकी सेवा, समय, शुल्क से जुड़े सवालों के जवाब दे सकता हूँ या "${firstReq}" दर्ज करने में मदद कर सकता हूँ। बताइए, मैं आपकी क्या सहायता करूँ?`;
+    return `नमस्ते! ${business.name} में आपका स्वागत है। मैं आपकी सेवा, समय, शुल्क से जुड़े सवालों के जवाब दे सकती हूँ या "${firstReq}" दर्ज करने में मदद कर सकती हूँ। बताइए, मैं आपकी क्या सहायता करूँ?`;
   }
   if (language === 'hinglish') {
     return `Namaste! ${business.name} ke front desk par aapka swagat hai. Aap timings, services, ya fees pooch sakte hain, ya "${firstReq}" book kar sakte hain. Batayein, aaj main aapki kya madad karoon?`;
@@ -139,7 +139,7 @@ export function createLanguageSwitchMessage(
     if (session.state === 'awaiting_confirmation' && activeReq) {
       return `${base}\n\n${buildConfirmationText(activeReq, session.collectedData, 'hi')}`;
     }
-    return `${base} बताइए, मैं आपकी क्या मदद कर सकता हूँ?`;
+    return `${base} बताइए, मैं आपकी क्या मदद कर सकती हूँ?`;
   }
 
   if (language === 'hinglish') {
@@ -150,7 +150,7 @@ export function createLanguageSwitchMessage(
     if (session.state === 'awaiting_confirmation' && activeReq) {
       return `${base}\n\n${buildConfirmationText(activeReq, session.collectedData, 'hinglish')}`;
     }
-    return `${base} Batayein, main aapki kya help kar sakta hoon?`;
+    return `${base} Batayein, main aapki kya help kar sakti hoon?`;
   }
 
   const base = 'Sure, I have switched to English.';
@@ -412,14 +412,14 @@ function answerBusinessQuestion(
       return {
         matched: true,
         intent: 'faq',
-        reply: `${bestFaq.answer}\n\nयदि आप चाहें, तो मैं इसके लिए अनुरोध भी दर्ज कर सकता हूँ।`,
+        reply: `${bestFaq.answer}\n\nयदि आप चाहें, तो मैं इसके लिए अनुरोध भी दर्ज कर सकती हूँ।`,
       };
     }
     if (lang === 'hinglish') {
       return {
         matched: true,
         intent: 'faq',
-        reply: `${bestFaq.answer}\n\nAgar aap chahein toh main aapki request ya appointment bhi book kar sakta hoon.`,
+        reply: `${bestFaq.answer}\n\nAgar aap chahein toh main aapki request ya appointment bhi book kar sakti hoon.`,
       };
     }
     return { matched: true, intent: 'faq', reply: bestFaq.answer };
@@ -961,9 +961,9 @@ export function processCustomerMessage(
       if (!nextField.required) askedOptional.push(nextField.key);
       const intro =
         workingSession.language === 'hi'
-          ? `ज़रूर, मैं आपका "${matchedReqType.name}" अनुरोध दर्ज करने में मदद करूँगा।`
+          ? `ज़रूर, मैं आपका "${matchedReqType.name}" अनुरोध दर्ज करने में मदद करूँगी।`
           : workingSession.language === 'hinglish'
-            ? `Bilkul, main aapka "${matchedReqType.name}" request start kar raha hoon.`
+            ? `Bilkul, main aapka "${matchedReqType.name}" request start kar rahi hoon.`
             : `I would be glad to help with your ${matchedReqType.name}.`;
 
       return replyWith(
@@ -1011,9 +1011,9 @@ export function processCustomerMessage(
   const reqNames = business.requestTypes.map((r) => r.name).join(', ') || 'a service request';
   const fallbackMsg =
     workingSession.language === 'hi'
-      ? `मैं ${business.name} की सेवाओं, समय, शुल्क या "${reqNames}" के लिए आपकी मदद कर सकता हूँ। यदि आप किसी व्यक्ति से बात करना चाहते हैं, तो "Request Human Assistance" चुन सकते हैं।`
+      ? `मैं ${business.name} की सेवाओं, समय, शुल्क या "${reqNames}" के लिए आपकी मदद कर सकती हूँ। यदि आप किसी व्यक्ति से बात करना चाहते हैं, तो "Request Human Assistance" चुन सकते हैं।`
       : workingSession.language === 'hinglish'
-        ? `Main ${business.name} ki services, timings, fees ya "${reqNames}" mein aapki help kar sakta hoon. Agar aap team se directly baat karna chahein toh "Request Human Assistance" use kar sakte hain.`
+        ? `Main ${business.name} ki services, timings, fees ya "${reqNames}" mein aapki help kar sakti hoon. Agar aap team se directly baat karna chahein toh "Request Human Assistance" use kar sakte hain.`
         : `I can help with questions about ${business.name}'s services, hours, and fees, or start ${reqNames}. You can also ask to speak with a team member anytime.`;
 
   return replyWith(fallbackMsg, 'idle', undefined, null, 'fallback');

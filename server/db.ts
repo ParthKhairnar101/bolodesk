@@ -375,7 +375,7 @@ function seedInitialDataIfEmpty(db: Database.Database): void {
           {
             id: 'm_s1_2',
             role: 'assistant',
-            content: 'Bilkul! Main aapki Teeth Cleaning & Polishing appointment book karne mein madad kar sakta hoon. Patient ka poora naam bata dijiye please.',
+            content: 'Bilkul! Main aapki Teeth Cleaning & Polishing appointment book karne mein madad kar sakti hoon. Patient ka poora naam bata dijiye please.',
             language: 'hinglish',
             timestamp: t3,
           },
@@ -437,7 +437,7 @@ function seedInitialDataIfEmpty(db: Database.Database): void {
           {
             id: 'm_s1_2',
             role: 'assistant',
-            content: 'Bilkul! Main aapki Teeth Cleaning & Polishing appointment book karne mein madad kar sakta hoon. Patient ka poora naam bata dijiye please.',
+            content: 'Bilkul! Main aapki Teeth Cleaning & Polishing appointment book karne mein madad kar sakti hoon. Patient ka poora naam bata dijiye please.',
             language: 'hinglish',
             timestamp: t3,
           },
