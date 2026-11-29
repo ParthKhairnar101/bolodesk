@@ -31,13 +31,18 @@ const CONFIRM_WORDS = [
 ];
 
 const CANCEL_WORDS = [
-  'no', 'cancel', 'stop', 'abort', 'nevermind', 'nahi', 'mat karo', 'ruko',
+  'no', 'cancel', 'stop', 'abort', 'nevermind', 'never mind', 'nahi', 'mat karo', 'ruko',
   'band karo', 'नहीं', 'रद्द', 'रुको', 'मत करो',
 ];
 
-const SKIP_WORDS = [
-  'skip', 'none', 'na', 'n/a', 'nothing', 'no thanks', 'nahi', 'rehne do',
-  'chhodo', 'kuch nahi', 'छोड़ें', 'छोड़ो', 'कुछ नहीं', 'नहीं',
+const EXPLICIT_CANCEL_PHRASES = [
+  'cancel request', 'cancel booking', 'cancel appointment', 'cancel this', 'cancel draft',
+  'cancel', 'stop', 'abort', 'nevermind', 'never mind', 'mat karo', 'band karo', 'ruko',
+  'request cancel', 'booking cancel', 'रद्द करें', 'रद्द करो', 'रद्द', 'मत करो', 'बंद करो', 'रुको',
+];
+
+const EXPLICIT_SKIP_WORDS = [
+  'skip', 'rehne do', 'chhodo', 'छोड़ें', 'छोड़ो',
 ];
 
 export function detectLanguageFromText(
@@ -115,7 +120,7 @@ export function createInitialGreeting(
   if (language === 'hinglish') {
     return `Namaste! ${business.name} ke front desk par aapka swagat hai. Aap timings, services, ya fees pooch sakte hain, ya "${firstReq}" book kar sakte hain. Batayein, aaj main aapki kya madad karoon?`;
   }
-  return `Welcome to ${business.name}. I can answer questions about our services, hours, or fees, and help you submit a ${firstReq.toLowerCase()}. How can I help you today?`;
+  return `Welcome to ${business.name}. I can answer questions about our services, hours, or fees, and help you submit a request such as ${firstReq}. How can I help you today?`;
 }
 
 export function createLanguageSwitchMessage(
@@ -198,35 +203,183 @@ function isAffirmative(text: string): boolean {
   });
 }
 
-function isNegative(text: string): boolean {
+function isExplicitCancellation(text: string): boolean {
   const norm = normalizeText(text);
-  return CANCEL_WORDS.some((w) => {
-    const nw = normalizeText(w);
-    return norm === nw || norm.startsWith(`${nw} `) || norm.includes(` ${nw}`);
+  if (!norm) return false;
+  return EXPLICIT_CANCEL_PHRASES.some((phrase) => {
+    const np = normalizeText(phrase);
+    return norm === np || norm.startsWith(`${np} `) || norm.endsWith(` ${np}`) || norm.includes(` ${np} `);
   });
 }
 
-function isSkip(text: string): boolean {
+function isExplicitSkip(text: string): boolean {
   const norm = normalizeText(text);
-  return SKIP_WORDS.some((w) => norm === normalizeText(w) || norm.startsWith(`${normalizeText(w)} `));
+  return EXPLICIT_SKIP_WORDS.some((w) => {
+    const nw = normalizeText(w);
+    return norm === nw || norm.startsWith(`${nw} `) || norm.endsWith(` ${nw}`);
+  });
 }
 
-function extractPhone(text: string): string | null {
-  const digits = text.replace(/[^\d]/g, '');
-  // Look for 10-digit Indian mobile number (with optional 91 prefix)
-  const match = text.match(/(?:\+?91[\s-]?)?([6-9]\d{9})\b/);
-  if (match) return match[1];
-  if (digits.length >= 10) {
-    const tail = digits.slice(-10);
-    if (/^[6-9]\d{9}$/.test(tail)) return tail;
-    return tail;
+const QUESTION_INQUIRY_CUES = new Set([
+  'what', 'when', 'where', 'which', 'how', 'who',
+  'timing', 'timings', 'hours', 'schedule', 'open', 'close', 'closed',
+  'fee', 'fees', 'price', 'prices', 'cost', 'charge', 'charges',
+  'parking', 'address', 'location', 'payment', 'upi', 'gpay', 'phonepe', 'insurance', 'walkin', 'walk-in',
+  'kya', 'kab', 'kahan', 'kidhar', 'kitna', 'kitne', 'kitni', 'kaise', 'kaun',
+  'batao', 'bataiye', 'bataye', 'samay', 'khula', 'band', 'paisa', 'paise', 'kharcha',
+  'क्या', 'कब', 'कहाँ', 'कहां', 'कितना', 'कितने', 'कितनी', 'कैसे', 'कौन',
+  'बताओ', 'बताइए', 'बताएं', 'समय', 'खुला', 'बंद', 'शुल्क', 'फीस', 'पता', 'पार्किंग',
+]);
+
+const QUESTION_PHRASE_CUES = [
+  'do you', 'does your', 'are you', 'is there', 'can i', 'could i', 'tell me',
+  'hai kya', 'hain kya', 'hota hai', 'milta hai', 'chalta hai', 'aa sakte',
+  'होता है', 'मिलता है', 'आ सकते', 'कितने बजे', 'कब खुलता', 'कब बंद',
+];
+
+function looksLikeQuestionOrInfoInquiry(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('?') || trimmed.includes('？')) {
+    return true;
   }
+  const norm = normalizeText(trimmed);
+  if (QUESTION_PHRASE_CUES.some((p) => norm.includes(p))) {
+    return true;
+  }
+  const tokens = norm.split(/[\s,.;:!'"()\-/]+/).filter(Boolean);
+  return tokens.some((t) => QUESTION_INQUIRY_CUES.has(t));
+}
+
+function isOptionalNegativeOrSkip(text: string): boolean {
+  if (isExplicitSkip(text)) {
+    return true;
+  }
+  if (looksLikeQuestionOrInfoInquiry(text)) {
+    return false;
+  }
+  const norm = normalizeText(text).replace(/^[,\s.।!]+|[,\s.।!]+$/g, '');
+  if (!norm) return false;
+
+  const exactNegativeOrSkip = new Set([
+    'no', 'none', 'na', 'n/a', 'nothing', 'nope', 'no thanks', 'no thank you',
+    'no symptoms', 'no symptom', 'no notes', 'no note', 'no problem', 'no pain',
+    'nothing else', 'nahi', 'nahi hai', 'nahin', 'nai', 'koi nahi', 'kuch nahi',
+    'koi problem nahi', 'koi dikkat nahi', 'koi dard nahi', 'bas itna hi',
+    'नहीं', 'नहीं है', 'कुछ नहीं', 'कोई नहीं', 'कोई समस्या नहीं', 'कोई दर्द नहीं',
+  ]);
+  if (exactNegativeOrSkip.has(norm)) {
+    return true;
+  }
+
+  // Phrases like "नहीं बस teeth cleaning का ही appointment करना है", "nahi bas...", "no just..."
+  const leadingNegativePrefixes = [
+    'no ', 'no, ', 'nope ', 'nothing ', 'none ',
+    'nahi ', 'nahi, ', 'nahin ', 'nai ',
+    'नहीं ', 'नहीं, ',
+  ];
+  return leadingNegativePrefixes.some((p) => norm.startsWith(p));
+}
+
+export function extractPhone(text: string): string | null {
+  if (!text) return null;
+
+  // Match standalone Indian 10-digit mobile numbers starting with 6-9,
+  // with optional +91 or 91 prefix. Never truncate longer digit sequences
+  // or concatenate unrelated numeric fragments.
+  const phoneRegex =
+    /(?<![\d+])(?:\+?91[\s-]?)?(?:([6-9]\d{9})|([6-9]\d{4})[\s-]([0-9]{5})|([6-9]\d{2})[\s-]([0-9]{3})[\s-]([0-9]{4}))(?![\d-])(?![\s-]\d)/g;
+
+  let match: RegExpExecArray | null;
+  while ((match = phoneRegex.exec(text)) !== null) {
+    // Reject if preceded by a non-91 country code like "+1 9876543210"
+    const prefixStart = Math.max(0, match.index - 6);
+    const before = text.slice(prefixStart, match.index);
+    if (/\+\d{1,3}[\s-]?$/.test(before)) {
+      continue;
+    }
+
+    const digits = (match[1] || `${match[2] || ''}${match[3] || ''}${match[4] || ''}${match[5] || ''}${match[6] || ''}`).replace(/\D/g, '');
+    if (/^[6-9]\d{9}$/.test(digits)) {
+      return digits;
+    }
+  }
+
   return null;
 }
 
+export function normalizePatientName(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+
+  // Remove only recognized self-introduction prefixes while preserving actual name casing/script.
+  const prefixPatterns: Array<{ re: RegExp; indicTrailingAux: boolean }> = [
+    // Gurmukhi
+    { re: /^(?:ਸੋ\s+ਮੈਂ|ਮੇਰਾ\s+ਨਾਮ|ਮੈਂ)(?=[\s,:;\-–—]|$)/u, indicTrailingAux: true },
+    // Devanagari
+    { re: /^(?:(?:तो|सो|नमस्ते)\s+)?(?:मेरा\s+नाम|मैं)(?=[\s,:;\-–—]|$)/u, indicTrailingAux: true },
+    // Hinglish
+    { re: /^(?:(?:so|toh|namaste)\s+)?(?:mera\s+naam|main)(?=[\s,:;\-–—]|$)/i, indicTrailingAux: true },
+    // English
+    { re: /^(?:(?:so|well|hi|hello)[,\s]+)?(?:my\s+name\s+is|this\s+is|i['’]?m|i\s+am)(?=[\s,:;\-–—]|$)/i, indicTrailingAux: false },
+  ];
+
+  let matchedPrefix = false;
+  let indicTrailingAux = false;
+  let cleaned = trimmed;
+
+  for (const { re, indicTrailingAux: allowTrailingAux } of prefixPatterns) {
+    const m = cleaned.match(re);
+    if (m) {
+      matchedPrefix = true;
+      indicTrailingAux = allowTrailingAux;
+      cleaned = cleaned.slice(m[0].length);
+      break;
+    }
+  }
+
+  if (!matchedPrefix) {
+    return trimmed;
+  }
+
+  // Trim leading/trailing punctuation and whitespace added by speech recognition
+  cleaned = cleaned
+    .replace(/^[\s,:;\-–—"'‘’“”।.!?]+/u, '')
+    .replace(/[\s,:;\-–—"'‘’“”।.!?]+$/u, '')
+    .trim();
+
+  if (indicTrailingAux && cleaned) {
+    cleaned = cleaned
+      .replace(/\s+(?:hai|hain|hoon|hu|है|हूँ|हूं|ਹੈ|ਹਾਂ)$/iu, '')
+      .replace(/[\s,:;\-–—"'‘’“”।.!?]+$/u, '')
+      .trim();
+  }
+
+  return cleaned;
+}
+
 function matchSelectOption(text: string, options: string[]): string | null {
-  const norm = normalizeText(text);
+  const norm = normalizeText(text).replace(/^[,\s.।!]+|[,\s.।!]+$/g, '');
   if (!norm || options.length === 0) return null;
+
+  // Special-case unambiguous Yes / No handling when those options exist
+  const yesOption = options.find((o) => normalizeText(o) === 'yes');
+  const noOption = options.find((o) => normalizeText(o) === 'no');
+  if (yesOption || noOption) {
+    const cleanNegExact = new Set([
+      'no', 'nope', 'nahi', 'nahi hai', 'nahin', 'nahin hai', 'nai', 'ji nahi', 'nahi ji',
+      'नहीं', 'नहीं है', 'जी नहीं', 'नहीं जी', 'नही', 'नही है',
+    ]);
+    if (noOption && (cleanNegExact.has(norm) || /^(?:no|nahi|nahin|नहीं)(?:[\s,]+|$)/.test(norm))) {
+      return noOption;
+    }
+    const cleanPosExact = new Set([
+      'yes', 'yeah', 'yep', 'haan', 'han', 'ji', 'ji haan', 'haan ji', 'हाँ', 'जी', 'जी हाँ', 'हाँ जी',
+    ]);
+    if (yesOption && (cleanPosExact.has(norm) || /^(?:yes|haan|han|हाँ)(?:[\s,]+|$)/.test(norm))) {
+      return yesOption;
+    }
+  }
 
   // Exact or substring match
   for (const opt of options) {
@@ -237,17 +390,17 @@ function matchSelectOption(text: string, options: string[]): string | null {
   }
 
   // Token overlap (handles "cleaning" -> "Teeth Cleaning & Polishing", "morning" -> "Morning (9:30 AM - 1:00 PM)")
-  const words = norm.split(/\s+/).filter((w) => w.length >= 3);
+  const words = norm.split(/\s+/).filter((w) => w.length >= 2);
   let bestOpt: string | null = null;
   let bestScore = 0;
 
-  // Hindi/Hinglish time/boolean aliases
+  // Hindi/Hinglish time/service aliases (avoid ambiguous 'ji'/'पहली' collision with 'No')
   const aliasMap: Record<string, string[]> = {
     morning: ['subah', 'सुबह', 'am', 'savere'],
     afternoon: ['dopahar', 'दोपहर', 'lunch'],
     evening: ['shaam', 'शाम', 'pm', 'night'],
-    yes: ['haan', 'han', 'ji', 'हाँ', 'पहली'],
-    no: ['nahi', 'nai', 'नहीं'],
+    yes: ['haan', 'han', 'हाँ'],
+    no: ['nahi', 'nahin', 'nai', 'नहीं'],
     cleaning: ['safai', 'clean', 'scaling', 'polish'],
     consultation: ['checkup', 'check-up', 'doctor', 'dikhaana'],
     root: ['rct', 'cavity', 'keeda'],
@@ -258,7 +411,7 @@ function matchSelectOption(text: string, options: string[]): string | null {
     const optTokens = normalizeText(opt).split(/[^a-z0-9]+/).filter(Boolean);
     let score = 0;
     for (const w of words) {
-      if (optTokens.some((ot) => ot.includes(w) || w.includes(ot))) {
+      if (w.length >= 3 && optTokens.some((ot) => ot.includes(w) || w.includes(ot))) {
         score += 2;
       }
       for (const [canon, aliases] of Object.entries(aliasMap)) {
@@ -279,7 +432,8 @@ function matchSelectOption(text: string, options: string[]): string | null {
 function prefillFieldsFromMessage(
   text: string,
   requestType: RequestTypeConfig,
-  collected: Record<string, string>
+  collected: Record<string, string>,
+  options?: { excludeBooleanSelectExceptKey?: string | null }
 ): Record<string, string> {
   const next = { ...collected };
   const norm = normalizeText(text);
@@ -291,6 +445,17 @@ function prefillFieldsFromMessage(
       const phone = extractPhone(text);
       if (phone) next[field.key] = phone;
     } else if (field.type === 'select' && field.options.length > 0) {
+      const isBooleanYesNo =
+        field.options.length === 2 &&
+        field.options.some((o) => normalizeText(o) === 'yes') &&
+        field.options.some((o) => normalizeText(o) === 'no');
+      if (
+        isBooleanYesNo &&
+        options?.excludeBooleanSelectExceptKey !== undefined &&
+        options.excludeBooleanSelectExceptKey !== field.key
+      ) {
+        continue;
+      }
       const matched = matchSelectOption(text, field.options);
       if (matched) next[field.key] = matched;
     } else if (field.type === 'date') {
@@ -347,12 +512,22 @@ function buildConfirmationText(
   return `Please review your ${requestType.confirmationLabel || requestType.name} details:\n${summary}\n\nShould I submit this request now? (Reply "Yes" to confirm, or use the Confirm button.)`;
 }
 
+const GENERIC_WORKFLOW_FAQ_WORDS = new Set([
+  'appointment', 'booking', 'book', 'service', 'services', 'cleaning', 'checkup',
+]);
+
 function answerBusinessQuestion(
   text: string,
   business: BusinessConfig,
-  lang: SupportedLanguage
+  lang: SupportedLanguage,
+  options?: { strictQuestionOnly?: boolean }
 ): { matched: boolean; reply: string; intent?: string } {
   const norm = normalizeText(text);
+  const strictQuestionOnly = Boolean(options?.strictQuestionOnly);
+
+  if (strictQuestionOnly && !looksLikeQuestionOrInfoInquiry(text)) {
+    return { matched: false, reply: '' };
+  }
 
   // 1. Operating hours check
   const hoursKeywords = [
@@ -394,12 +569,27 @@ function answerBusinessQuestion(
 
   for (const faq of business.faqs) {
     let score = 0;
+    let hasSpecificKeyword = false;
     for (const kw of faq.keywords) {
-      if (kw && norm.includes(normalizeText(kw))) score += 3;
+      const nkw = normalizeText(kw);
+      if (nkw && norm.includes(nkw)) {
+        score += 3;
+        if (!GENERIC_WORKFLOW_FAQ_WORDS.has(nkw)) {
+          hasSpecificKeyword = true;
+        }
+      }
     }
     const qWords = normalizeText(faq.question).split(/\s+/).filter((w) => w.length >= 4);
     for (const qw of qWords) {
-      if (norm.includes(qw)) score += 1;
+      if (norm.includes(qw)) {
+        score += 1;
+        if (!GENERIC_WORKFLOW_FAQ_WORDS.has(qw)) {
+          hasSpecificKeyword = true;
+        }
+      }
+    }
+    if (strictQuestionOnly && !hasSpecificKeyword) {
+      continue;
     }
     if (score > bestFaqScore) {
       bestFaqScore = score;
@@ -808,7 +998,15 @@ export function processCustomerMessage(
         };
       }
 
-      if (options?.explicitAction === 'cancel' || isNegative(text)) {
+      const isConfirmationCancel =
+        isExplicitCancellation(text) ||
+        CANCEL_WORDS.some((w) => {
+          const nw = normalizeText(w);
+          const norm = normalizeText(text);
+          return norm === nw || norm.startsWith(`${nw} `) || norm.includes(` ${nw}`);
+        });
+
+      if (options?.explicitAction === 'cancel' || isConfirmationCancel) {
         const cancelMsg =
           workingSession.language === 'hi'
             ? 'ठीक है, मैंने यह ड्राफ़्ट रद्द कर दिया है। अगर आपको कुछ और पूछना या बुक करना हो तो बताएं।'
@@ -847,7 +1045,7 @@ export function processCustomerMessage(
   if (workingSession.state === 'collecting_fields' && workingSession.activeRequestTypeId) {
     const activeReq = business.requestTypes.find((r) => r.id === workingSession.activeRequestTypeId);
     if (activeReq) {
-      if (isNegative(text) && !isSkip(text)) {
+      if (isExplicitCancellation(text)) {
         const cancelMsg =
           workingSession.language === 'hi'
             ? 'ठीक है, मैंने यह अनुरोध रोक दिया है। आप जब चाहें फिर से शुरू कर सकते हैं।'
@@ -866,27 +1064,71 @@ export function processCustomerMessage(
       const collected = { ...workingSession.collectedData };
       const askedOptional = [...workingSession.askedOptionalKeys];
 
-      // Allow FAQ side-question mid-flow without losing progress
-      const sideFaq = answerBusinessQuestion(text, business, workingSession.language);
-      if (sideFaq.matched && pendingField && !extractPhone(text)) {
-        const promptAgain = getFieldPrompt(pendingField, workingSession.language);
-        return replyWith(
-          `${sideFaq.reply}\n\n${promptAgain}`,
-          'collecting_fields',
-          undefined,
-          null,
-          sideFaq.intent
-        );
-      }
+      const answerSideFaqIfGenuine = (): EngineProcessResult | null => {
+        if (!pendingField) return null;
+        const sideFaq = answerBusinessQuestion(text, business, workingSession.language, {
+          strictQuestionOnly: true,
+        });
+        if (sideFaq.matched) {
+          const promptAgain = getFieldPrompt(pendingField, workingSession.language);
+          return replyWith(
+            `${sideFaq.reply}\n\n${promptAgain}`,
+            'collecting_fields',
+            undefined,
+            null,
+            sideFaq.intent
+          );
+        }
+        return null;
+      };
+
+      let skippedPendingField = false;
 
       if (pendingField) {
-        if (!pendingField.required && isSkip(text)) {
+        if (pendingField.type === 'select' && pendingField.options.length > 0) {
+          const hasNoOption = pendingField.options.some((o) => normalizeText(o) === 'no');
+
+          // If explicitly skipping an optional select field (e.g., "skip", "rehne do")
+          if (!pendingField.required && (isExplicitSkip(text) || (!hasNoOption && isOptionalNegativeOrSkip(text)))) {
+            if (!askedOptional.includes(pendingField.key)) {
+              askedOptional.push(pendingField.key);
+            }
+            skippedPendingField = true;
+          } else {
+            // If user clearly asked an information question (e.g., "What is the consultation fee?"), answer FAQ before matching select words
+            if (looksLikeQuestionOrInfoInquiry(text)) {
+              const faqRes = answerSideFaqIfGenuine();
+              if (faqRes) return faqRes;
+            }
+
+            const matchedOption = matchSelectOption(text, pendingField.options);
+            if (!matchedOption) {
+              const faqRes = answerSideFaqIfGenuine();
+              if (faqRes) return faqRes;
+
+              const optsText = pendingField.options.join(', ');
+              const invalidOptMsg =
+                workingSession.language === 'hi'
+                  ? `कृपया दिए गए विकल्पों में से एक चुनें: ${optsText}`
+                  : workingSession.language === 'hinglish'
+                    ? `Please in options mein se ek select karein: ${optsText}`
+                    : `Please choose one of the available options: ${optsText}`;
+              return replyWith(invalidOptMsg, 'collecting_fields');
+            }
+            collected[pendingField.key] = matchedOption;
+          }
+        } else if (!pendingField.required && isOptionalNegativeOrSkip(text)) {
+          // Optional non-select field (e.g., Symptoms or Notes): negative/no-additional-info skips cleanly
           if (!askedOptional.includes(pendingField.key)) {
             askedOptional.push(pendingField.key);
           }
+          skippedPendingField = true;
         } else if (pendingField.type === 'phone') {
           const phone = extractPhone(text);
           if (!phone) {
+            const faqRes = answerSideFaqIfGenuine();
+            if (faqRes) return faqRes;
+
             const invalidPhoneMsg =
               workingSession.language === 'hi'
                 ? 'कृपया सही 10 अंकों का मोबाइल नंबर लिखें (जैसे 9876543210)।'
@@ -896,29 +1138,34 @@ export function processCustomerMessage(
             return replyWith(invalidPhoneMsg, 'collecting_fields');
           }
           collected[pendingField.key] = phone;
-        } else if (pendingField.type === 'select' && pendingField.options.length > 0) {
-          const matchedOption = matchSelectOption(text, pendingField.options);
-          if (!matchedOption) {
-            const optsText = pendingField.options.join(', ');
-            const invalidOptMsg =
-              workingSession.language === 'hi'
-                ? `कृपया दिए गए विकल्पों में से एक चुनें: ${optsText}`
-                : workingSession.language === 'hinglish'
-                  ? `Please in options mein se ek select karein: ${optsText}`
-                  : `Please choose one of the available options: ${optsText}`;
-            return replyWith(invalidOptMsg, 'collecting_fields');
-          }
-          collected[pendingField.key] = matchedOption;
         } else {
-          if (text.length < 2) {
+          // Allow genuine FAQ side-question mid-flow without losing progress
+          const faqRes = answerSideFaqIfGenuine();
+          if (faqRes) return faqRes;
+
+          const normalizedValue =
+            pendingField.key === 'patient_name' ? normalizePatientName(text) : text;
+
+          if (normalizedValue.length < 2) {
             return replyWith(getFieldPrompt(pendingField, workingSession.language), 'collecting_fields');
           }
-          collected[pendingField.key] = text;
+          collected[pendingField.key] = normalizedValue;
+        }
+      } else {
+        const sideFaq = answerBusinessQuestion(text, business, workingSession.language, {
+          strictQuestionOnly: true,
+        });
+        if (sideFaq.matched) {
+          return replyWith(sideFaq.reply, 'collecting_fields', undefined, null, sideFaq.intent);
         }
       }
 
       // Also opportunistically prefill any extra info provided in the same turn
-      const merged = prefillFieldsFromMessage(text, activeReq, collected);
+      const merged = skippedPendingField
+        ? collected
+        : prefillFieldsFromMessage(text, activeReq, collected, {
+            excludeBooleanSelectExceptKey: pendingField?.key ?? null,
+          });
       const nextField = findNextPendingField(activeReq, merged, askedOptional);
 
       if (nextField) {
@@ -953,7 +1200,9 @@ export function processCustomerMessage(
   }
 
   if (matchedReqType) {
-    const collected = prefillFieldsFromMessage(text, matchedReqType, {});
+    const collected = prefillFieldsFromMessage(text, matchedReqType, {}, {
+      excludeBooleanSelectExceptKey: null,
+    });
     const askedOptional: string[] = [];
     const nextField = findNextPendingField(matchedReqType, collected, askedOptional);
 

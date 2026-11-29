@@ -24,6 +24,10 @@ import {
   MAX_RECORDING_SECONDS,
   pickSupportedRecordingMimeType,
 } from '../services/voiceAdapter';
+import {
+  runVoiceInputStartSequence,
+  type VoiceGreetingMessage,
+} from '../services/voiceTurnFlow';
 import type {
   ActiveScreen,
   BusinessConfig,
@@ -98,6 +102,8 @@ export function CustomerVoiceDeskView({
   const [synthesizingMsgId, setSynthesizingMsgId] = useState<string | null>(null);
   const [playingMsgId, setPlayingMsgId] = useState<string | null>(null);
   const [autoplayBlockedMsgId, setAutoplayBlockedMsgId] = useState<string | null>(null);
+  const [isPreparingVoice, setIsPreparingVoice] = useState(false);
+  const [isPlayingGreeting, setIsPlayingGreeting] = useState(false);
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -106,6 +112,12 @@ export function CustomerVoiceDeskView({
   const recordTimerRef = useRef<number | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const playedMessageIdsRef = useRef<Set<string>>(new Set());
+  const greetingHandledSessionsRef = useRef<Set<string>>(new Set());
+  const greetingWaiterAbortRef = useRef<((mode: 'stopped' | 'cancelled') => void) | null>(null);
+  const isStartingVoiceRef = useRef(false);
+  const convGenerationRef = useRef(0);
+  const prevSessionIdRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
 
   const stopStreamTracks = useCallback(() => {
@@ -126,13 +138,28 @@ export function CustomerVoiceDeskView({
       audioElRef.current = null;
     }
     setPlayingMsgId(null);
+    if (greetingWaiterAbortRef.current) {
+      const resolveWaiter = greetingWaiterAbortRef.current;
+      greetingWaiterAbortRef.current = null;
+      resolveWaiter('stopped');
+    }
   }, []);
 
   const clearAudioCache = useCallback(() => {
-    stopAudioPlayback();
+    if (greetingWaiterAbortRef.current) {
+      const resolveWaiter = greetingWaiterAbortRef.current;
+      greetingWaiterAbortRef.current = null;
+      resolveWaiter('cancelled');
+    }
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      audioElRef.current.currentTime = 0;
+      audioElRef.current = null;
+    }
+    setPlayingMsgId(null);
     audioCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
     audioCacheRef.current.clear();
-  }, [stopAudioPlayback]);
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -152,6 +179,7 @@ export function CustomerVoiceDeskView({
 
     return () => {
       isMountedRef.current = false;
+      convGenerationRef.current += 1;
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         try {
           mediaRecorderRef.current.stop();
@@ -163,6 +191,36 @@ export function CustomerVoiceDeskView({
       clearAudioCache();
     };
   }, [clearAudioCache, stopStreamTracks]);
+
+  // Reset active voice/transcript/greeting playback state whenever a new conversation starts
+  useEffect(() => {
+    const nextId = session?.id ?? null;
+    if (prevSessionIdRef.current !== null && prevSessionIdRef.current !== nextId) {
+      convGenerationRef.current += 1;
+      isStartingVoiceRef.current = false;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.ondataavailable = null;
+          mediaRecorderRef.current.onstop = null;
+          mediaRecorderRef.current.onerror = null;
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore stop errors on session reset
+        }
+        mediaRecorderRef.current = null;
+      }
+      stopStreamTracks();
+      clearAudioCache();
+      setIsRecording(false);
+      setRecordingSeconds(0);
+      setIsPreparingVoice(false);
+      setIsPlayingGreeting(false);
+      setPendingTranscript(null);
+      setVoiceError(null);
+      setErrorMsg(null);
+    }
+    prevSessionIdRef.current = nextId;
+  }, [session?.id, clearAudioCache, stopStreamTracks]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -209,6 +267,29 @@ export function CustomerVoiceDeskView({
     return prompts.slice(0, 4);
   }, [business]);
 
+  const getOrSynthesizeAudioUrl = useCallback(
+    async (msg: { id: string; content: string; language: SupportedLanguage }): Promise<string> => {
+      const cachedUrl = audioCacheRef.current.get(msg.id);
+      if (cachedUrl) {
+        return cachedUrl;
+      }
+
+      setSynthesizingMsgId(msg.id);
+      try {
+        const res = await api.synthesizeSpeech(msg.content, msg.language);
+        const blob = base64AudioToBlob(res.audioBase64, res.mimeType);
+        const url = URL.createObjectURL(blob);
+        audioCacheRef.current.set(msg.id, url);
+        return url;
+      } finally {
+        if (isMountedRef.current) {
+          setSynthesizingMsgId(null);
+        }
+      }
+    },
+    []
+  );
+
   const playAudioUrl = useCallback(
     async (msgId: string, audioUrl: string) => {
       stopAudioPlayback();
@@ -231,6 +312,7 @@ export function CustomerVoiceDeskView({
         setPlayingMsgId(msgId);
         setAutoplayBlockedMsgId(null);
         await audio.play();
+        playedMessageIdsRef.current.add(msgId);
       } catch (err) {
         if (!isMountedRef.current) return;
         setPlayingMsgId(null);
@@ -244,6 +326,84 @@ export function CustomerVoiceDeskView({
     [stopAudioPlayback]
   );
 
+  const playGreetingAndWait = useCallback(
+    async (greeting: VoiceGreetingMessage, activeGeneration: number): Promise<void> => {
+      const audioUrl = await getOrSynthesizeAudioUrl(greeting);
+      if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) {
+        return;
+      }
+
+      stopAudioPlayback();
+      const audio = new Audio(audioUrl);
+      audioElRef.current = audio;
+      setPlayingMsgId(greeting.id);
+      setAutoplayBlockedMsgId(null);
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          audio.onended = null;
+          audio.onerror = null;
+          if (greetingWaiterAbortRef.current === abortWaiter) {
+            greetingWaiterAbortRef.current = null;
+          }
+          if (audioElRef.current === audio) {
+            audioElRef.current = null;
+          }
+          if (isMountedRef.current) {
+            setPlayingMsgId((prev) => (prev === greeting.id ? null : prev));
+          }
+        };
+
+        const abortWaiter = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+
+        greetingWaiterAbortRef.current = abortWaiter;
+
+        audio.onended = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+
+        audio.onerror = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('Unable to play welcome message audio in this browser.'));
+        };
+
+        audio
+          .play()
+          .then(() => {
+            if (settled) return;
+            playedMessageIdsRef.current.add(greeting.id);
+          })
+          .catch((err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (err instanceof DOMException && err.name === 'NotAllowedError') {
+              setAutoplayBlockedMsgId(greeting.id);
+              reject(new Error('Browser blocked automatic welcome message playback.'));
+            } else {
+              reject(
+                err instanceof Error
+                  ? err
+                  : new Error('Unable to play welcome message audio.')
+              );
+            }
+          });
+      });
+    },
+    [getOrSynthesizeAudioUrl, stopAudioPlayback]
+  );
+
   const speakAssistantMessage = useCallback(
     async (msg: ChatMessage, forcePlay = false) => {
       if (!voiceStatus?.configured) return;
@@ -254,33 +414,19 @@ export function CustomerVoiceDeskView({
         return;
       }
 
-      const cachedUrl = audioCacheRef.current.get(msg.id);
-      if (cachedUrl) {
-        await playAudioUrl(msg.id, cachedUrl);
-        return;
-      }
-
-      setSynthesizingMsgId(msg.id);
       setVoiceError(null);
       try {
-        const res = await api.synthesizeSpeech(msg.content, msg.language);
+        const url = await getOrSynthesizeAudioUrl(msg);
         if (!isMountedRef.current) return;
-        const blob = base64AudioToBlob(res.audioBase64, res.mimeType);
-        const url = URL.createObjectURL(blob);
-        audioCacheRef.current.set(msg.id, url);
         await playAudioUrl(msg.id, url);
       } catch (err) {
         if (!isMountedRef.current) return;
         setVoiceError(
           err instanceof Error ? err.message : 'Unable to generate spoken response.'
         );
-      } finally {
-        if (isMountedRef.current) {
-          setSynthesizingMsgId(null);
-        }
       }
     },
-    [autoSpeak, playAudioUrl, playingMsgId, stopAudioPlayback, voiceStatus?.configured]
+    [autoSpeak, getOrSynthesizeAudioUrl, playAudioUrl, playingMsgId, stopAudioPlayback, voiceStatus?.configured]
   );
 
   const handleSend = async (
@@ -291,7 +437,17 @@ export function CustomerVoiceDeskView({
       fromVoice?: boolean;
     }
   ) => {
-    if (!session || !textToSend.trim() || sending || isTranscribing || isRecording) return;
+    if (
+      !session ||
+      !textToSend.trim() ||
+      sending ||
+      isTranscribing ||
+      isRecording ||
+      isPreparingVoice ||
+      isPlayingGreeting
+    ) {
+      return;
+    }
     setSending(true);
     setErrorMsg(null);
     setVoiceError(null);
@@ -345,7 +501,17 @@ export function CustomerVoiceDeskView({
   }, [stopStreamTracks]);
 
   const startRecording = async () => {
-    if (!session || sending || isTranscribing || isRecording) return;
+    if (
+      !session ||
+      sending ||
+      isTranscribing ||
+      isRecording ||
+      isPreparingVoice ||
+      isPlayingGreeting ||
+      isStartingVoiceRef.current
+    ) {
+      return;
+    }
     setVoiceError(null);
     setErrorMsg(null);
 
@@ -362,107 +528,150 @@ export function CustomerVoiceDeskView({
       return;
     }
 
+    isStartingVoiceRef.current = true;
+    setIsPreparingVoice(true);
     stopAudioPlayback();
 
-    let stream: MediaStream;
+    const activeGeneration = convGenerationRef.current;
+    const firstMsg = session.messages[0];
+    const initialGreeting: VoiceGreetingMessage | null =
+      firstMsg && firstMsg.role === 'assistant'
+        ? { id: firstMsg.id, content: firstMsg.content, language: firstMsg.language }
+        : null;
+
+    const maxSec = voiceStatus?.maxRecordingSeconds || MAX_RECORDING_SECONDS;
+
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
+      await runVoiceInputStartSequence<MediaStream>({
+        sessionId: session.id,
+        greetingMessage: initialGreeting,
+        playedMessageIds: playedMessageIdsRef.current,
+        greetingHandledSessions: greetingHandledSessionsRef.current,
+        requestMicrophone: () =>
+          navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              echoCancellation: true,
+              noiseSuppression: true,
+            },
+          }),
+        releaseMicrophone: (stream) => {
+          stream.getTracks().forEach((track) => track.stop());
+        },
+        playGreeting: (greeting) => playGreetingAndWait(greeting, activeGeneration),
+        onPlayingGreetingChange: (playing) => {
+          if (isMountedRef.current && convGenerationRef.current === activeGeneration) {
+            setIsPlayingGreeting(playing);
+          }
+        },
+        onGreetingError: (message) => {
+          if (isMountedRef.current && convGenerationRef.current === activeGeneration) {
+            setVoiceError(message);
+          }
+        },
+        isStale: () => !isMountedRef.current || convGenerationRef.current !== activeGeneration,
+        startMediaRecorder: (stream) => {
+          mediaStreamRef.current = stream;
+          audioChunksRef.current = [];
+
+          const mimeType = pickSupportedRecordingMimeType();
+          let recorder: MediaRecorder;
+          try {
+            recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+          } catch {
+            stopStreamTracks();
+            throw new Error('Unable to initialize audio recorder in this browser.');
+          }
+
+          mediaRecorderRef.current = recorder;
+
+          recorder.ondataavailable = (event) => {
+            if (event.data && event.data.size > 0) {
+              audioChunksRef.current.push(event.data);
+            }
+          };
+
+          recorder.onerror = () => {
+            stopStreamTracks();
+            if (isMountedRef.current) {
+              setIsRecording(false);
+              setVoiceError('Audio recording encountered an unexpected browser error.');
+            }
+          };
+
+          recorder.onstop = async () => {
+            stopStreamTracks();
+            if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) return;
+
+            setIsRecording(false);
+            setRecordingSeconds(0);
+
+            const recordedBlob = new Blob(audioChunksRef.current, {
+              type: recorder.mimeType || 'audio/webm',
+            });
+            audioChunksRef.current = [];
+
+            if (recordedBlob.size === 0) {
+              setVoiceError('No audio was captured. Please hold the mic and speak clearly.');
+              return;
+            }
+
+            setIsTranscribing(true);
+            try {
+              const wavResult = await convertBlobToMono16kWav(recordedBlob);
+              const hint = business.supportedLanguages.includes('hinglish')
+                ? 'hinglish'
+                : session.language;
+              const sttRes = await api.transcribeAudio(wavResult.wavBlob, hint);
+              if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) return;
+
+              setPendingTranscript({
+                text: sttRes.transcript,
+                detectedLanguage: sttRes.detectedLanguage,
+                durationSeconds: sttRes.durationSeconds,
+                modeUsed: sttRes.modeUsed,
+              });
+            } catch (err) {
+              if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) return;
+              setVoiceError(err instanceof Error ? err.message : 'Unable to transcribe recording.');
+            } finally {
+              if (isMountedRef.current) {
+                setIsTranscribing(false);
+              }
+            }
+          };
+
+          setRecordingSeconds(0);
+          setIsRecording(true);
+          recorder.start(250);
+        },
+        startRecordingTimer: () => {
+          recordTimerRef.current = window.setInterval(() => {
+            setRecordingSeconds((prev) => {
+              const next = prev + 1;
+              if (next >= maxSec) {
+                stopRecording();
+              }
+              return next;
+            });
+          }, 1000);
         },
       });
     } catch (err) {
-      setVoiceError(formatMicrophoneError(err));
-      return;
-    }
-
-    mediaStreamRef.current = stream;
-    audioChunksRef.current = [];
-
-    const mimeType = pickSupportedRecordingMimeType();
-    let recorder: MediaRecorder;
-    try {
-      recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-    } catch {
-      stopStreamTracks();
-      setVoiceError('Unable to initialize audio recorder in this browser.');
-      return;
-    }
-
-    mediaRecorderRef.current = recorder;
-
-    recorder.ondataavailable = (event) => {
-      if (event.data && event.data.size > 0) {
-        audioChunksRef.current.push(event.data);
+      if (isMountedRef.current && convGenerationRef.current === activeGeneration) {
+        if (err instanceof Error && err.message === 'Unable to initialize audio recorder in this browser.') {
+          setVoiceError(err.message);
+        } else {
+          setVoiceError(formatMicrophoneError(err));
+        }
       }
-    };
-
-    recorder.onerror = () => {
-      stopStreamTracks();
+    } finally {
+      isStartingVoiceRef.current = false;
       if (isMountedRef.current) {
-        setIsRecording(false);
-        setVoiceError('Audio recording encountered an unexpected browser error.');
+        setIsPreparingVoice(false);
+        setIsPlayingGreeting(false);
       }
-    };
-
-    recorder.onstop = async () => {
-      stopStreamTracks();
-      if (!isMountedRef.current) return;
-
-      setIsRecording(false);
-      setRecordingSeconds(0);
-
-      const recordedBlob = new Blob(audioChunksRef.current, {
-        type: recorder.mimeType || 'audio/webm',
-      });
-      audioChunksRef.current = [];
-
-      if (recordedBlob.size === 0) {
-        setVoiceError('No audio was captured. Please hold the mic and speak clearly.');
-        return;
-      }
-
-      setIsTranscribing(true);
-      try {
-        const wavResult = await convertBlobToMono16kWav(recordedBlob);
-        const hint = business.supportedLanguages.includes('hinglish')
-          ? 'hinglish'
-          : session.language;
-        const sttRes = await api.transcribeAudio(wavResult.wavBlob, hint);
-        if (!isMountedRef.current) return;
-
-        setPendingTranscript({
-          text: sttRes.transcript,
-          detectedLanguage: sttRes.detectedLanguage,
-          durationSeconds: sttRes.durationSeconds,
-          modeUsed: sttRes.modeUsed,
-        });
-      } catch (err) {
-        if (!isMountedRef.current) return;
-        setVoiceError(err instanceof Error ? err.message : 'Unable to transcribe recording.');
-      } finally {
-        if (isMountedRef.current) {
-          setIsTranscribing(false);
-        }
-      }
-    };
-
-    setRecordingSeconds(0);
-    setIsRecording(true);
-    recorder.start(250);
-
-    const maxSec = voiceStatus?.maxRecordingSeconds || MAX_RECORDING_SECONDS;
-    recordTimerRef.current = window.setInterval(() => {
-      setRecordingSeconds((prev) => {
-        const next = prev + 1;
-        if (next >= maxSec) {
-          stopRecording();
-        }
-        return next;
-      });
-    }, 1000);
+    }
   };
 
   const handleLanguageSwitch = async (lang: SupportedLanguage) => {
@@ -512,7 +721,25 @@ export function CustomerVoiceDeskView({
   };
 
   const handleResetChat = async () => {
+    convGenerationRef.current += 1;
+    isStartingVoiceRef.current = false;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.onerror = null;
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stop error on reset
+      }
+      mediaRecorderRef.current = null;
+    }
+    stopStreamTracks();
     clearAudioCache();
+    setIsRecording(false);
+    setRecordingSeconds(0);
+    setIsPreparingVoice(false);
+    setIsPlayingGreeting(false);
     setPendingTranscript(null);
     setVoiceError(null);
     setErrorMsg(null);
@@ -879,11 +1106,21 @@ export function CustomerVoiceDeskView({
               ) : (
                 <button
                   type="button"
-                  disabled={!voiceConfigured || sending || isTranscribing}
+                  disabled={!voiceConfigured || sending || isTranscribing || isPreparingVoice || isPlayingGreeting}
                   onClick={startRecording}
                   className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
                 >
-                  {isTranscribing ? (
+                  {isPlayingGreeting ? (
+                    <>
+                      <Volume2 className="w-4 h-4 animate-pulse" aria-hidden="true" />
+                      <span>Playing welcome message...</span>
+                    </>
+                  ) : isPreparingVoice ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      <span>Starting microphone...</span>
+                    </>
+                  ) : isTranscribing ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                       <span>Transcribing with Sarvam…</span>
@@ -900,13 +1137,17 @@ export function CustomerVoiceDeskView({
               )}
 
               <span className="text-xs text-[#727B78] tabular-nums">
-                {isRecording
-                  ? 'Listening… speak in English, Hindi, or Hinglish (25s max)'
-                  : isTranscribing
-                    ? 'Converting to 16 kHz mono WAV & transcribing…'
-                    : voiceConfigured
-                      ? `Turn-based push-to-talk · ${maxSec}s max · Transcript reviewed before send`
-                      : 'Text input active below'}
+                {isPlayingGreeting
+                  ? 'Playing welcome message… recording starts automatically once finished'
+                  : isPreparingVoice
+                    ? 'Requesting microphone permission…'
+                    : isRecording
+                      ? 'Listening… speak in English, Hindi, or Hinglish (25s max)'
+                      : isTranscribing
+                        ? 'Converting to 16 kHz mono WAV & transcribing…'
+                        : voiceConfigured
+                          ? `Turn-based push-to-talk · ${maxSec}s max · Transcript reviewed before send`
+                          : 'Text input active below'}
               </span>
             </div>
 

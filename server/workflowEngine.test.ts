@@ -5,6 +5,8 @@ import type { ConversationSession, SupportedLanguage } from './types.ts';
 import {
   createInitialGreeting,
   createLanguageSwitchMessage,
+  extractPhone,
+  normalizePatientName,
   processCustomerMessage,
 } from './workflowEngine.ts';
 
@@ -23,6 +25,22 @@ function makeSession(language: SupportedLanguage): ConversationSession {
     linkedRequestId: null,
     createdAt: now,
     updatedAt: now,
+  };
+}
+
+function makeSessionAtField(
+  language: SupportedLanguage,
+  pendingFieldKey: string,
+  collectedData: Record<string, string> = {},
+  askedOptionalKeys: string[] = []
+): ConversationSession {
+  return {
+    ...makeSession(language),
+    state: 'collecting_fields',
+    activeRequestTypeId: 'req_appointment',
+    collectedData,
+    pendingFieldKey,
+    askedOptionalKeys,
   };
 }
 
@@ -146,4 +164,197 @@ test('Customer-directed Hindi/Hinglish prompts remain untouched', () => {
 
   const servicePrompt = session.messages[session.messages.length - 1]?.content || '';
   assert.match(servicePrompt, /बुक करना चाहते हैं/);
+});
+
+test('English initial greeting uses natural grammar across configured request types', () => {
+  const business = createSampleBusinessConfig();
+  const greeting = createInitialGreeting(business, 'en');
+
+  assert.doesNotMatch(greeting, /\ba appointment\b/i);
+  assert.match(greeting, /submit a request such as Appointment Booking/i);
+
+  const customBusiness = {
+    ...business,
+    requestTypes: [
+      { ...business.requestTypes[0], name: 'Order Inquiry' },
+    ],
+  };
+  const customGreeting = createInitialGreeting(customBusiness, 'en');
+  assert.doesNotMatch(customGreeting, /\ba order\b/i);
+  assert.match(customGreeting, /submit a request such as Order Inquiry/i);
+});
+
+test('First Visit select field handles "No", "Nahi", "Nahi hai", and "नहीं" without cancelling', () => {
+  const business = createSampleBusinessConfig();
+  const baseCollected = {
+    patient_name: 'Parth Khairnar',
+    mobile_number: '9876543210',
+    service_name: 'Teeth Cleaning & Polishing',
+    preferred_date: 'Tomorrow',
+    preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+  };
+
+  for (const answer of ['No', 'Nahi', 'Nahi hai', 'नहीं']) {
+    const startSession = makeSessionAtField('en', 'first_visit', baseCollected, ['symptoms_notes', 'first_visit']);
+    const res = processCustomerMessage(startSession, business, answer, nextReqId);
+
+    assert.equal(res.session.state, 'awaiting_confirmation', `Answer "${answer}" should reach confirmation`);
+    assert.equal(res.session.collectedData.first_visit, 'No', `Answer "${answer}" should store "No"`);
+  }
+});
+
+test('Optional Symptoms or Notes field skips cleanly for negative answers without cancelling or triggering walk-in FAQ', () => {
+  const business = createSampleBusinessConfig();
+  const baseCollected = {
+    patient_name: 'Parth Khairnar',
+    mobile_number: '9876543210',
+    service_name: 'Teeth Cleaning & Polishing',
+    preferred_date: 'Tomorrow',
+    preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+  };
+
+  const skipPhrases = [
+    'No',
+    'None',
+    'No symptoms',
+    'Nahi',
+    'Koi nahi',
+    'नहीं',
+    'नहीं बस teeth cleaning का appointment करना है',
+    'नहीं बस teeth cleaning का ही appointment करना है',
+  ];
+
+  for (const phrase of skipPhrases) {
+    const startSession = makeSessionAtField('hinglish', 'symptoms_notes', baseCollected, ['symptoms_notes']);
+    const res = processCustomerMessage(startSession, business, phrase, nextReqId);
+
+    assert.equal(res.session.state, 'collecting_fields', `Phrase "${phrase}" should keep collecting`);
+    assert.equal(res.session.pendingFieldKey, 'first_visit', `Phrase "${phrase}" should advance to first_visit`);
+    assert.equal(res.session.collectedData.symptoms_notes, undefined);
+    assert.equal(res.session.collectedData.service_name, 'Teeth Cleaning & Polishing');
+
+    const lastMsg = res.session.messages[res.session.messages.length - 1];
+    assert.notEqual(lastMsg?.metadata?.intent, 'faq');
+    assert.doesNotMatch(lastMsg?.content || '', /walk-in/i);
+  }
+});
+
+test('Genuine clinic timings question answers FAQ mid-collection and preserves pending field and collected data', () => {
+  const business = createSampleBusinessConfig();
+  const collected = {
+    patient_name: 'Parth Khairnar',
+    mobile_number: '9876543210',
+    service_name: 'Teeth Cleaning & Polishing',
+    preferred_date: 'Tomorrow',
+    preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+  };
+  const session = makeSessionAtField('hinglish', 'symptoms_notes', collected, ['symptoms_notes']);
+
+  const res = processCustomerMessage(session, business, 'Clinic ke timings kya hain?', nextReqId);
+  const lastMsg = res.session.messages[res.session.messages.length - 1];
+
+  assert.equal(res.session.state, 'collecting_fields');
+  assert.equal(res.session.pendingFieldKey, 'symptoms_notes');
+  assert.deepEqual(res.session.collectedData, collected);
+  assert.equal(lastMsg?.metadata?.intent, 'operating_hours');
+  assert.match(lastMsg?.content || '', /09:30/);
+  assert.match(lastMsg?.content || '', /specific problem ya note/i);
+});
+
+test('Explicit cancellation phrases still cancel active draft, and "No" cancels in confirmation state', () => {
+  const business = createSampleBusinessConfig();
+  const collected = {
+    patient_name: 'Parth Khairnar',
+    mobile_number: '9876543210',
+  };
+
+  for (const phrase of ['Cancel request', 'Cancel booking', 'Stop', 'Abort', 'Never mind']) {
+    const session = makeSessionAtField('en', 'service_name', collected);
+    const res = processCustomerMessage(session, business, phrase, nextReqId);
+
+    assert.equal(res.session.state, 'idle', `"${phrase}" should cancel active collection`);
+    assert.deepEqual(res.session.collectedData, {});
+    assert.equal(res.session.activeRequestTypeId, null);
+  }
+
+  const confirmSession: ConversationSession = {
+    ...makeSession('en'),
+    state: 'awaiting_confirmation',
+    activeRequestTypeId: 'req_appointment',
+    collectedData: {
+      patient_name: 'Parth Khairnar',
+      mobile_number: '9876543210',
+      service_name: 'Teeth Cleaning & Polishing',
+      preferred_date: 'Tomorrow',
+      preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+    },
+  };
+  const confirmCancel = processCustomerMessage(confirmSession, business, 'No', nextReqId);
+  assert.equal(confirmCancel.session.state, 'idle');
+  assert.deepEqual(confirmCancel.session.collectedData, {});
+});
+
+test('Strict Indian mobile number validation accepts valid formats and rejects invalid numbers without truncation', () => {
+  assert.equal(extractPhone('9876543210'), '9876543210');
+  assert.equal(extractPhone('+91 9876543210'), '9876543210');
+  assert.equal(extractPhone('919876543210'), '9876543210');
+  assert.equal(extractPhone('Call me at +91 98765 43210 tomorrow'), '9876543210');
+
+  // Rejected cases
+  assert.equal(extractPhone('98765432001'), null);
+  assert.equal(extractPhone('9198765432101'), null);
+  assert.equal(extractPhone('5876543210'), null);
+  assert.equal(extractPhone('+91 5876543210'), null);
+  assert.equal(extractPhone('915876543210'), null);
+  assert.equal(extractPhone('09876543210'), null);
+  assert.equal(extractPhone('Age 25 pin 560038 code 1234'), null);
+
+  const business = createSampleBusinessConfig();
+  // Initial utterance with invalid 11-digit number leaves mobile_number uncollected
+  const initRes = processCustomerMessage(
+    makeSession('en'),
+    business,
+    'Book teeth cleaning for tomorrow morning, my number is 98765432001',
+    nextReqId
+  );
+  assert.equal(initRes.session.collectedData.mobile_number, undefined);
+
+  // Pending phone field rejects 11-digit number and shows validation prompt
+  const phoneSession = makeSessionAtField('en', 'mobile_number', { patient_name: 'Parth Khairnar' });
+  const badPhoneRes = processCustomerMessage(phoneSession, business, '98765432001', nextReqId);
+  assert.equal(badPhoneRes.session.collectedData.mobile_number, undefined);
+  assert.equal(badPhoneRes.session.pendingFieldKey, 'mobile_number');
+  const reply = badPhoneRes.session.messages[badPhoneRes.session.messages.length - 1]?.content || '';
+  assert.match(reply, /valid 10-digit mobile number/i);
+});
+
+test('Patient-name introductions are normalized without altering actual names or non-name text fields', () => {
+  assert.equal(normalizePatientName('My name is Parth Khairnar.'), 'Parth Khairnar');
+  assert.equal(normalizePatientName('I am Parth Khairnar'), 'Parth Khairnar');
+  assert.equal(normalizePatientName("I'm Parth Khairnar"), 'Parth Khairnar');
+  assert.equal(normalizePatientName('This is Parth Khairnar'), 'Parth Khairnar');
+  assert.equal(normalizePatientName('Mera naam Parth Khairnar hai.'), 'Parth Khairnar');
+  assert.equal(normalizePatientName('मेरा नाम रोहन शर्मा है।'), 'रोहन शर्मा');
+  assert.equal(normalizePatientName('मैं पार्थ खैरनार हूँ'), 'पार्थ खैरनार');
+  assert.equal(normalizePatientName('ਮੇਰਾ ਨਾਮ Parth Khairnar ਹੈ'), 'Parth Khairnar');
+  assert.equal(normalizePatientName('ਮੈਂ Parth Khairnar'), 'Parth Khairnar');
+  assert.equal(normalizePatientName('So main Parth Khairnar'), 'Parth Khairnar');
+  assert.equal(normalizePatientName('ਸੋ ਮੈਂ Parth Khairnar.'), 'Parth Khairnar');
+  assert.equal(normalizePatientName('Parth Khairnar'), 'Parth Khairnar');
+
+  const business = createSampleBusinessConfig();
+  const nameSession = makeSessionAtField('en', 'patient_name');
+  const nameRes = processCustomerMessage(nameSession, business, 'ਸੋ ਮੈਂ Parth Khairnar.', nextReqId);
+  assert.equal(nameRes.session.collectedData.patient_name, 'Parth Khairnar');
+
+  // Must NOT strip prefixes from arbitrary text fields like symptoms_notes
+  const notesSession = makeSessionAtField('en', 'symptoms_notes', {
+    patient_name: 'Parth Khairnar',
+    mobile_number: '9876543210',
+    service_name: 'Teeth Cleaning & Polishing',
+    preferred_date: 'Tomorrow',
+    preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+  });
+  const notesRes = processCustomerMessage(notesSession, business, 'I am having mild sensitivity', nextReqId);
+  assert.equal(notesRes.session.collectedData.symptoms_notes, 'I am having mild sensitivity');
 });
