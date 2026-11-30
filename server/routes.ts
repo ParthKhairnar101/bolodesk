@@ -5,6 +5,7 @@ import {
   createSampleBusinessConfig,
   generateRequestId,
   getActiveBusiness,
+  getBusinessById,
   getConversationById,
   getDb,
   getServiceRequestById,
@@ -24,9 +25,12 @@ import type {
   SupportedLanguage,
 } from './types.ts';
 import {
+  buildConfirmationText,
   createInitialGreeting,
   createLanguageSwitchMessage,
   escalateConversationSession,
+  findNextPendingField,
+  getFieldPrompt,
   processCustomerMessage,
 } from './workflowEngine.ts';
 import {
@@ -37,9 +41,15 @@ import {
   VoiceServiceError,
   type SttLanguageHint,
 } from './sarvamVoice.ts';
+import { VALID_LANGUAGES, validateBusinessConfig } from '../shared/businessValidation.ts';
 
-const VALID_LANGUAGES = new Set<SupportedLanguage>(['en', 'hi', 'hinglish']);
-const VALID_FIELD_TYPES = new Set(['text', 'phone', 'date', 'time', 'select']);
+const VALID_REQUEST_STATUSES = new Set<RequestStatus>([
+  'pending',
+  'needs_info',
+  'escalated',
+  'approved',
+  'rejected',
+]);
 
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
@@ -49,72 +59,16 @@ function isNonEmptyString(val: unknown): val is string {
   return typeof val === 'string' && val.trim().length > 0;
 }
 
-function validateBusinessPayload(body: unknown): { ok: true; data: BusinessConfig } | { ok: false; error: string } {
-  if (!body || typeof body !== 'object') {
-    return { ok: false, error: 'Invalid business configuration payload.' };
+function getConversationBusinessOr404(
+  session: ConversationSession,
+  res: express.Response
+): BusinessConfig | null {
+  const business = getBusinessById(session.businessId);
+  if (!business) {
+    res.status(404).json({ error: 'Associated business configuration not found.' });
+    return null;
   }
-  const b = body as Partial<BusinessConfig>;
-  if (!isNonEmptyString(b.name) || b.name.trim().length > 120) {
-    return { ok: false, error: 'Business name is required (max 120 characters).' };
-  }
-  if (!isNonEmptyString(b.description)) {
-    return { ok: false, error: 'Business description is required.' };
-  }
-  if (!Array.isArray(b.supportedLanguages) || b.supportedLanguages.length === 0) {
-    return { ok: false, error: 'Select at least one supported language.' };
-  }
-  for (const lang of b.supportedLanguages) {
-    if (!VALID_LANGUAGES.has(lang)) {
-      return { ok: false, error: `Unsupported language code: ${String(lang)}` };
-    }
-  }
-  if (!Array.isArray(b.requestTypes) || b.requestTypes.length === 0) {
-    return { ok: false, error: 'Configure at least one customer request type.' };
-  }
-  for (const rt of b.requestTypes) {
-    if (!isNonEmptyString(rt.name)) {
-      return { ok: false, error: 'Every request type must have a name.' };
-    }
-    if (!Array.isArray(rt.fields)) {
-      return { ok: false, error: `Request type "${rt.name}" must define fields.` };
-    }
-    for (const f of rt.fields) {
-      if (!isNonEmptyString(f.key) || !isNonEmptyString(f.label)) {
-        return { ok: false, error: `Every field in "${rt.name}" needs a key and label.` };
-      }
-      if (!VALID_FIELD_TYPES.has(f.type)) {
-        return { ok: false, error: `Invalid field type "${f.type}" in "${rt.name}".` };
-      }
-    }
-  }
-
-  const sanitized: BusinessConfig = {
-    id: isNonEmptyString(b.id) ? b.id.trim() : uid('biz'),
-    name: b.name.trim(),
-    category: typeof b.category === 'string' ? b.category.trim() : 'Small Business',
-    tagline: typeof b.tagline === 'string' ? b.tagline.trim() : '',
-    description: b.description.trim(),
-    address: typeof b.address === 'string' ? b.address.trim() : '',
-    phone: typeof b.phone === 'string' ? b.phone.trim() : '',
-    supportedLanguages: Array.from(new Set(b.supportedLanguages)),
-    operatingHours: Array.isArray(b.operatingHours) ? b.operatingHours : [],
-    services: Array.isArray(b.services) ? b.services : [],
-    faqs: Array.isArray(b.faqs) ? b.faqs : [],
-    requestTypes: b.requestTypes,
-    escalationRules: b.escalationRules || {
-      allowCustomerEscalation: true,
-      triggerKeywords: ['human', 'owner', 'staff', 'callback'],
-      autoEscalateUrgentKeywords: ['urgent', 'emergency'],
-      escalateAfterHours: false,
-      callbackSlaText: 'Within 30 minutes during business hours',
-      escalationMessageEn: 'Our team has been notified and will contact you shortly.',
-      escalationMessageHi: 'हमारी टीम को सूचित कर दिया गया है और वे शीघ्र ही आपसे संपर्क करेंगे।',
-      escalationMessageHinglish: 'Hamari team ko notify kar diya gaya hai, aapko jaldi callback milega.',
-    },
-    updatedAt: new Date().toISOString(),
-  };
-
-  return { ok: true, data: sanitized };
+  return business;
 }
 
 export function createApiRouter(): express.Router {
@@ -158,8 +112,23 @@ export function createApiRouter(): express.Router {
           ? rawHint
           : 'auto';
 
+      let business: BusinessConfig | null = null;
+      const rawConversationId =
+        typeof req.body?.conversationId === 'string' ? req.body.conversationId.trim() : '';
+
+      if (rawConversationId) {
+        const session = getConversationById(rawConversationId);
+        if (!session) {
+          res.status(404).json({ error: 'Conversation not found.' });
+          return;
+        }
+        business = getConversationBusinessOr404(session, res);
+        if (!business) return;
+      } else {
+        business = getActiveBusiness();
+      }
+
       try {
-        const business = getActiveBusiness();
         const result = await transcribeWithSarvam(
           req.file.buffer,
           languageHint,
@@ -205,8 +174,8 @@ export function createApiRouter(): express.Router {
       const db = getDb();
       db.prepare('SELECT 1').get();
       res.json({ status: 'ok', database: 'sqlite', timestamp: new Date().toISOString() });
-    } catch (err) {
-      res.status(500).json({ status: 'error', error: err instanceof Error ? err.message : 'Health check failed' });
+    } catch {
+      res.status(500).json({ status: 'error', error: 'Database health check failed.' });
     }
   });
 
@@ -223,17 +192,18 @@ export function createApiRouter(): express.Router {
   });
 
   router.put('/business', (req, res) => {
-    const validation = validateBusinessPayload(req.body);
+    const validation = validateBusinessConfig(req.body);
     if (!validation.ok) {
       res.status(400).json({ error: validation.error });
       return;
     }
-    const saved = saveBusinessConfig(validation.data);
+    const targetId = validation.data.id || getActiveBusiness().id;
+    const saved = saveBusinessConfig({ ...validation.data, id: targetId });
     res.json({ business: saved });
   });
 
   router.post('/businesses', (req, res) => {
-    const validation = validateBusinessPayload(req.body);
+    const validation = validateBusinessConfig(req.body);
     if (!validation.ok) {
       res.status(400).json({ error: validation.error });
       return;
@@ -261,10 +231,27 @@ export function createApiRouter(): express.Router {
 
   // Customer Voice Desk Conversation routes
   router.post('/desk/conversations', (req, res) => {
-    const business = getActiveBusiness();
+    let business: BusinessConfig | null = null;
+    if (isNonEmptyString(req.body?.businessId)) {
+      business = getBusinessById(req.body.businessId.trim());
+      if (!business) {
+        res.status(404).json({ error: 'Business profile not found.' });
+        return;
+      }
+    } else {
+      business = getActiveBusiness();
+    }
+
     const requestedLang = req.body?.language as SupportedLanguage | undefined;
+    if (
+      requestedLang !== undefined &&
+      (!VALID_LANGUAGES.has(requestedLang) || !business.supportedLanguages.includes(requestedLang))
+    ) {
+      res.status(400).json({ error: `Language "${String(requestedLang)}" is not enabled for ${business.name}.` });
+      return;
+    }
     const language: SupportedLanguage =
-      requestedLang && VALID_LANGUAGES.has(requestedLang) && business.supportedLanguages.includes(requestedLang)
+      requestedLang && business.supportedLanguages.includes(requestedLang)
         ? requestedLang
         : business.supportedLanguages[0] || 'en';
 
@@ -313,19 +300,42 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    const business = getConversationBusinessOr404(session, res);
+    if (!business) return;
+
     const messageText = req.body?.message;
-    const explicitRequestTypeId = req.body?.requestTypeId as string | undefined;
-    const explicitAction = req.body?.action as 'confirm' | 'cancel' | undefined;
+    const explicitRequestTypeId = req.body?.requestTypeId;
+    const explicitAction = req.body?.action;
 
     if (!isNonEmptyString(messageText) || messageText.trim().length > 1200) {
       res.status(400).json({ error: 'Message text is required (max 1200 characters).' });
       return;
     }
 
-    const business = getActiveBusiness();
+    if (explicitRequestTypeId !== undefined) {
+      if (
+        !isNonEmptyString(explicitRequestTypeId) ||
+        !business.requestTypes.some((rt) => rt.id === explicitRequestTypeId.trim())
+      ) {
+        res.status(400).json({ error: 'Selected request type does not belong to this business.' });
+        return;
+      }
+    }
+
+    if (explicitAction !== undefined && explicitAction !== 'confirm' && explicitAction !== 'cancel') {
+      res.status(400).json({ error: 'Invalid conversation action.' });
+      return;
+    }
+
+    const existingLinkedRequest = session.linkedRequestId
+      ? getServiceRequestById(session.linkedRequestId)
+      : null;
+
     const result = processCustomerMessage(session, business, messageText, generateRequestId, {
-      explicitRequestTypeId,
+      explicitRequestTypeId:
+        typeof explicitRequestTypeId === 'string' ? explicitRequestTypeId.trim() : undefined,
       explicitAction,
+      existingLinkedRequest,
     });
 
     const savedSession = saveConversation(result.session);
@@ -353,7 +363,9 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const business = getActiveBusiness();
+    const business = getConversationBusinessOr404(session, res);
+    if (!business) return;
+
     if (!business.supportedLanguages.includes(lang)) {
       res.status(400).json({ error: `Language "${lang}" is not enabled for ${business.name}.` });
       return;
@@ -388,6 +400,15 @@ export function createApiRouter(): express.Router {
       res.status(404).json({ error: 'Conversation not found.' });
       return;
     }
+
+    const business = getConversationBusinessOr404(session, res);
+    if (!business) return;
+
+    if (session.state === 'submitted' || session.state === 'escalated') {
+      res.status(400).json({ error: 'Submitted or escalated requests can no longer be edited here.' });
+      return;
+    }
+
     const updates = req.body?.fields;
     if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
       res.status(400).json({ error: 'Fields object is required.' });
@@ -403,9 +424,53 @@ export function createApiRouter(): express.Router {
       }
     }
 
+    const activeReq = session.activeRequestTypeId
+      ? business.requestTypes.find((rt) => rt.id === session.activeRequestTypeId) || null
+      : null;
+
+    let nextState = session.state;
+    let nextPendingFieldKey = session.pendingFieldKey;
+    const nextMessages = [...session.messages];
+
+    if (
+      activeReq &&
+      (session.state === 'collecting_fields' || session.state === 'awaiting_confirmation')
+    ) {
+      const nextPending = findNextPendingField(activeReq, cleaned, session.askedOptionalKeys);
+      if (!nextPending) {
+        nextState = 'awaiting_confirmation';
+        nextPendingFieldKey = null;
+        if (session.state !== 'awaiting_confirmation') {
+          nextMessages.push({
+            id: uid('msg'),
+            role: 'assistant',
+            content: buildConfirmationText(activeReq, cleaned, session.language),
+            language: session.language,
+            timestamp: new Date().toISOString(),
+            metadata: { intent: 'confirm_request' },
+          });
+        }
+      } else {
+        nextState = 'collecting_fields';
+        nextPendingFieldKey = nextPending.key;
+        if (nextPending.key !== session.pendingFieldKey) {
+          nextMessages.push({
+            id: uid('msg'),
+            role: 'assistant',
+            content: getFieldPrompt(nextPending, session.language),
+            language: session.language,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+    }
+
     const updated = saveConversation({
       ...session,
+      state: nextState,
       collectedData: cleaned,
+      pendingFieldKey: nextPendingFieldKey,
+      messages: nextMessages,
     });
     res.json({ session: updated });
   });
@@ -417,13 +482,25 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const business = getActiveBusiness();
+    const business = getConversationBusinessOr404(session, res);
+    if (!business) return;
+
     const reason = isNonEmptyString(req.body?.reason)
       ? req.body.reason.trim()
       : 'Customer clicked Request Human Assistance';
     const note = isNonEmptyString(req.body?.note) ? req.body.note.trim() : undefined;
+    const existingLinkedRequest = session.linkedRequestId
+      ? getServiceRequestById(session.linkedRequestId)
+      : null;
 
-    const result = escalateConversationSession(session, business, reason, generateRequestId, note);
+    const result = escalateConversationSession(
+      session,
+      business,
+      reason,
+      generateRequestId,
+      note,
+      existingLinkedRequest
+    );
     const savedSession = saveConversation(result.session);
     const savedRequest = result.createdOrUpdatedRequest
       ? saveServiceRequest(result.createdOrUpdatedRequest)
@@ -434,10 +511,27 @@ export function createApiRouter(): express.Router {
 
   // Owner Request Inbox routes
   router.get('/requests', (req, res) => {
-    const business = getActiveBusiness();
-    const statusFilter = req.query.status as string | undefined;
+    let business: BusinessConfig | null = null;
+    const requestedBusinessId =
+      typeof req.query.businessId === 'string' ? req.query.businessId.trim() : '';
+    if (requestedBusinessId) {
+      business = getBusinessById(requestedBusinessId);
+      if (!business) {
+        res.status(404).json({ error: 'Business profile not found.' });
+        return;
+      }
+    } else {
+      business = getActiveBusiness();
+    }
+
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : 'all';
+    if (statusFilter !== 'all' && !VALID_REQUEST_STATUSES.has(statusFilter as RequestStatus)) {
+      res.status(400).json({ error: 'Invalid status filter.' });
+      return;
+    }
+
     let requests = listServiceRequests(business.id);
-    if (statusFilter && statusFilter !== 'all') {
+    if (statusFilter !== 'all') {
       requests = requests.filter((r) => r.status === statusFilter);
     }
     res.json({ requests, businessName: business.name });
@@ -462,32 +556,49 @@ export function createApiRouter(): express.Router {
       res.status(400).json({ error: 'Invalid owner action.' });
       return;
     }
+
+    if (existing.status === 'approved' || existing.status === 'rejected') {
+      res.status(409).json({
+        error: `This request is already ${existing.status} and cannot be modified further.`,
+      });
+      return;
+    }
+
+    if (action === 'mark_callback' && existing.status === 'escalated') {
+      res.status(409).json({
+        error: 'This request is already marked for human follow-up / callback.',
+      });
+      return;
+    }
+
     if (action === 'request_info' && !note) {
-      res.status(400).json({ error: 'Please enter what additional information is needed.' });
+      res.status(400).json({
+        error: 'Please enter an internal note describing what additional information is needed.',
+      });
       return;
     }
 
     const now = new Date().toISOString();
     let nextStatus: RequestStatus = existing.status;
     let logAction: RequestActionLog['action'] = 'approved';
-    let defaultNote = '';
+    let timelineNote = '';
 
     if (action === 'approve') {
       nextStatus = 'approved';
       logAction = 'approved';
-      defaultNote = note || 'Request approved by business owner.';
+      timelineNote = note || 'Request approved by business owner.';
     } else if (action === 'reject') {
       nextStatus = 'rejected';
       logAction = 'rejected';
-      defaultNote = note || 'Request declined by business owner.';
+      timelineNote = note || 'Request declined by business owner.';
     } else if (action === 'request_info') {
       nextStatus = 'needs_info';
       logAction = 'requested_info';
-      defaultNote = note;
+      timelineNote = `Internal follow-up needed (no automatic message sent; contact customer manually): ${note}`;
     } else if (action === 'mark_callback') {
       nextStatus = 'escalated';
       logAction = 'marked_callback';
-      defaultNote = note || 'Marked for human follow-up / callback.';
+      timelineNote = note || 'Marked for human follow-up / callback.';
     }
 
     const nextTimeline: RequestActionLog[] = [
@@ -495,21 +606,26 @@ export function createApiRouter(): express.Router {
       {
         id: uid('tl'),
         action: logAction,
-        note: defaultNote,
+        note: timelineNote,
         actor: 'owner',
         timestamp: now,
       },
     ];
 
     const nextTranscript = [...existing.transcript];
-    if (action === 'request_info' || (note && action !== 'mark_callback')) {
+    if (action === 'request_info') {
       nextTranscript.push({
         id: uid('msg'),
         role: 'owner',
-        content:
-          action === 'request_info'
-            ? `Additional information requested: ${note}`
-            : `Owner update (${nextStatus.replace('_', ' ')}): ${note}`,
+        content: `Internal owner note — additional info needed (manual customer follow-up required): ${note}`,
+        language: existing.language,
+        timestamp: now,
+      });
+    } else if (note && action !== 'mark_callback') {
+      nextTranscript.push({
+        id: uid('msg'),
+        role: 'owner',
+        content: `Owner update (${nextStatus.replace('_', ' ')}): ${note}`,
         language: existing.language,
         timestamp: now,
       });
@@ -523,9 +639,13 @@ export function createApiRouter(): express.Router {
       transcript: nextTranscript,
     });
 
-    // Also sync owner update to the linked conversation session if present
+    // Sync owner update to the linked conversation session if it still references this request
     const linkedConv = getConversationById(existing.conversationId);
-    if (linkedConv && (action === 'request_info' || note)) {
+    if (
+      linkedConv &&
+      linkedConv.linkedRequestId === existing.id &&
+      (action === 'request_info' || (note && action !== 'mark_callback'))
+    ) {
       saveConversation({
         ...linkedConv,
         messages: nextTranscript,
@@ -535,5 +655,41 @@ export function createApiRouter(): express.Router {
     res.json({ request: updatedRequest });
   });
 
+  router.use((_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   return router;
+}
+
+export function createApiApp(): express.Express {
+  getDb();
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+  app.use('/api', createApiRouter());
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (
+        err instanceof SyntaxError &&
+        'status' in err &&
+        (err as { status?: number }).status === 400
+      ) {
+        res.status(400).json({ error: 'Malformed JSON request body.' });
+        return;
+      }
+      res.status(500).json({ error: 'An unexpected server error occurred.' });
+    }
+  );
+
+  return app;
 }

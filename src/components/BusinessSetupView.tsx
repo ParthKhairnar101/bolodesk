@@ -7,6 +7,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { validateBusinessConfig } from '../../shared/businessValidation';
 import type {
   BusinessConfig,
   FieldType,
@@ -50,6 +51,25 @@ function slugifyKey(label: string): string {
   );
 }
 
+function uniqueId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function makeUniqueFieldKey(baseSlug: string, fields: RequestFieldConfig[], currentIdx: number): string {
+  const taken = new Set(
+    fields
+      .filter((_, i) => i !== currentIdx)
+      .map((f) => f.key.trim())
+      .filter(Boolean)
+  );
+  if (!taken.has(baseSlug)) return baseSlug;
+  let suffix = 2;
+  while (taken.has(`${baseSlug}_${suffix}`)) {
+    suffix += 1;
+  }
+  return `${baseSlug}_${suffix}`;
+}
+
 export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupViewProps) {
   const [draft, setDraft] = useState<BusinessConfig>(business);
   const [section, setSection] = useState<SetupSection>('profile');
@@ -62,11 +82,18 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
   }, [business]);
 
   const handleSave = async () => {
-    setSaving(true);
     setSaveMessage(null);
     setErrorMessage(null);
+
+    const validation = validateBusinessConfig(draft);
+    if (!validation.ok) {
+      setErrorMessage(validation.error);
+      return;
+    }
+
+    setSaving(true);
     try {
-      const res = await api.saveBusiness(draft);
+      const res = await api.saveBusiness({ ...validation.data, id: draft.id });
       onBusinessSaved(res.business);
       setSaveMessage('Configuration saved to SQLite. Customer Voice Desk updated.');
     } catch (err) {
@@ -107,7 +134,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
       services: [
         ...prev.services,
         {
-          id: `srv_${Date.now()}`,
+          id: uniqueId('srv'),
           name: 'New Service',
           description: 'Describe what is included in this service.',
           duration: '30 mins',
@@ -124,7 +151,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
       faqs: [
         ...prev.faqs,
         {
-          id: `faq_${Date.now()}`,
+          id: uniqueId('faq'),
           question: 'New frequently asked question?',
           answer: 'Clear, helpful answer for customers.',
           keywords: ['info'],
@@ -135,7 +162,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
 
   const addRequestType = () => {
     const newReq: RequestTypeConfig = {
-      id: `req_${Date.now()}`,
+      id: uniqueId('req'),
       name: 'New Request Type',
       description: 'Describe when customers should use this workflow.',
       keywords: ['request', 'inquiry'],
@@ -169,22 +196,24 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
   };
 
   const addFieldToRequestType = (reqId: string, required: boolean) => {
-    const newField: RequestFieldConfig = {
-      key: `field_${Date.now().toString().slice(-4)}`,
-      label: required ? 'Required Detail' : 'Optional Note',
-      type: 'text',
-      required,
-      placeholder: '',
-      options: [],
-      promptEn: 'Please provide this detail.',
-      promptHi: 'कृपया यह जानकारी दें।',
-      promptHinglish: 'Please yeh detail bata dijiye.',
-    };
     setDraft((prev) => ({
       ...prev,
-      requestTypes: prev.requestTypes.map((rt) =>
-        rt.id === reqId ? { ...rt, fields: [...rt.fields, newField] } : rt
-      ),
+      requestTypes: prev.requestTypes.map((rt) => {
+        if (rt.id !== reqId) return rt;
+        const key = makeUniqueFieldKey(uniqueId('field'), rt.fields, -1);
+        const newField: RequestFieldConfig = {
+          key,
+          label: required ? 'Required Detail' : 'Optional Note',
+          type: 'text',
+          required,
+          placeholder: '',
+          options: [],
+          promptEn: 'Please provide this detail.',
+          promptHi: 'कृपया यह जानकारी दें।',
+          promptHinglish: 'Please yeh detail bata dijiye.',
+        };
+        return { ...rt, fields: [...rt.fields, newField] };
+      }),
     }));
   };
 
@@ -770,7 +799,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                         {rt.fields.map((field, fIdx) => (
                           <div key={`${rt.id}-${fIdx}`} className="p-4 space-y-3">
                             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
-                              <div className="sm:col-span-4">
+                              <div className="sm:col-span-3">
                                 <label className="block text-[11px] text-[#727B78] mb-1">
                                   Field Label
                                 </label>
@@ -783,18 +812,48 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                                     nextFields[fIdx] = {
                                       ...field,
                                       label: e.target.value,
-                                      key: field.key.startsWith('field_')
-                                        ? slugifyKey(e.target.value)
-                                        : field.key,
                                     };
                                     nextTypes[rtIdx] = { ...rt, fields: nextFields };
                                     setDraft({ ...draft, requestTypes: nextTypes });
+                                  }}
+                                  onBlur={(e) => {
+                                    if (field.key.startsWith('field_')) {
+                                      const nextTypes = [...draft.requestTypes];
+                                      const nextFields = [...rt.fields];
+                                      nextFields[fIdx] = {
+                                        ...field,
+                                        key: makeUniqueFieldKey(slugifyKey(e.target.value), rt.fields, fIdx),
+                                      };
+                                      nextTypes[rtIdx] = { ...rt, fields: nextFields };
+                                      setDraft({ ...draft, requestTypes: nextTypes });
+                                    }
                                   }}
                                   className="w-full px-3 py-1.5 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-md"
                                 />
                               </div>
 
                               <div className="sm:col-span-3">
+                                <label className="block text-[11px] text-[#727B78] mb-1">
+                                  Field Key
+                                </label>
+                                <input
+                                  type="text"
+                                  value={field.key}
+                                  onChange={(e) => {
+                                    const nextTypes = [...draft.requestTypes];
+                                    const nextFields = [...rt.fields];
+                                    nextFields[fIdx] = {
+                                      ...field,
+                                      key: e.target.value.replace(/\s+/g, '_'),
+                                    };
+                                    nextTypes[rtIdx] = { ...rt, fields: nextFields };
+                                    setDraft({ ...draft, requestTypes: nextTypes });
+                                  }}
+                                  className="w-full px-3 py-1.5 text-xs font-mono bg-[#FAF8F4] border border-[#E6E1D6] rounded-md"
+                                />
+                              </div>
+
+                              <div className="sm:col-span-2">
                                 <label className="block text-[11px] text-[#727B78] mb-1">
                                   Input Type
                                 </label>

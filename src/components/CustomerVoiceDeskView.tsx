@@ -218,9 +218,16 @@ export function CustomerVoiceDeskView({
       setPendingTranscript(null);
       setVoiceError(null);
       setErrorMsg(null);
+      setEditingFields(false);
     }
     prevSessionIdRef.current = nextId;
   }, [session?.id, clearAudioCache, stopStreamTracks]);
+
+  useEffect(() => {
+    if (session?.state === 'submitted' || session?.state === 'escalated') {
+      setEditingFields(false);
+    }
+  }, [session?.state]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -557,6 +564,13 @@ export function CustomerVoiceDeskView({
           }),
         releaseMicrophone: (stream) => {
           stream.getTracks().forEach((track) => track.stop());
+          if (mediaStreamRef.current === stream) {
+            mediaStreamRef.current = null;
+          }
+          if (recordTimerRef.current !== null) {
+            window.clearInterval(recordTimerRef.current);
+            recordTimerRef.current = null;
+          }
         },
         playGreeting: (greeting) => playGreetingAndWait(greeting, activeGeneration),
         onPlayingGreetingChange: (playing) => {
@@ -622,7 +636,7 @@ export function CustomerVoiceDeskView({
               const hint = business.supportedLanguages.includes('hinglish')
                 ? 'hinglish'
                 : session.language;
-              const sttRes = await api.transcribeAudio(wavResult.wavBlob, hint);
+              const sttRes = await api.transcribeAudio(wavResult.wavBlob, hint, session.id);
               if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) return;
 
               setPendingTranscript({
@@ -641,9 +655,16 @@ export function CustomerVoiceDeskView({
             }
           };
 
-          setRecordingSeconds(0);
-          setIsRecording(true);
-          recorder.start(250);
+          try {
+            recorder.start(250);
+            setRecordingSeconds(0);
+            setIsRecording(true);
+          } catch {
+            mediaRecorderRef.current = null;
+            stopStreamTracks();
+            setIsRecording(false);
+            throw new Error('Unable to initialize audio recorder in this browser.');
+          }
         },
         startRecordingTimer: () => {
           recordTimerRef.current = window.setInterval(() => {

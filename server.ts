@@ -41,6 +41,29 @@ async function startServer() {
     }
   }
 
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (
+        err instanceof SyntaxError &&
+        'status' in err &&
+        (err as { status?: number }).status === 400
+      ) {
+        res.status(400).json({ error: 'Malformed JSON request body.' });
+        return;
+      }
+      res.status(500).json({ error: 'An unexpected server error occurred.' });
+    }
+  );
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`BoloDesk server listening on http://localhost:${PORT}`);
     console.log(`SQLite storage: ${getDatabasePath()}`);

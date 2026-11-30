@@ -168,7 +168,7 @@ export function createLanguageSwitchMessage(
   return `${base} How can I assist you?`;
 }
 
-function getFieldPrompt(field: RequestFieldConfig, lang: SupportedLanguage): string {
+export function getFieldPrompt(field: RequestFieldConfig, lang: SupportedLanguage): string {
   if (lang === 'hi') {
     return field.promptHi?.trim() || `कृपया ${field.label} बताएं।`;
   }
@@ -182,13 +182,24 @@ function normalizeText(s: string): string {
   return s.toLowerCase().replace(/\s+/g, ' ').trim();
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsKeyword(normText: string, rawKeyword: string): boolean {
+  const kw = normalizeText(rawKeyword);
+  if (!kw) return false;
+  if (/^[a-z0-9\s-]+$/i.test(kw)) {
+    const pattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(kw)}(?:$|[^a-z0-9])`, 'i');
+    return pattern.test(normText);
+  }
+  return normText.includes(kw);
+}
+
 function matchesAnyPhrase(text: string, phrases: string[]): string | null {
   const norm = normalizeText(text);
   for (const phrase of phrases) {
-    const p = normalizeText(phrase);
-    if (!p) continue;
-    // Check substring or word match
-    if (norm.includes(p)) {
+    if (containsKeyword(norm, phrase)) {
       return phrase;
     }
   }
@@ -468,13 +479,20 @@ function prefillFieldsFromMessage(
         else if (raw === 'aaj' || raw === 'आज') next[field.key] = 'Today';
         else next[field.key] = raw.charAt(0).toUpperCase() + raw.slice(1);
       }
+    } else if (field.type === 'time') {
+      const timeMatch = text.match(
+        /\b((?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*(?:am|pm)|(?:[01]?\d|2[0-3]):[0-5]\d)\b/i
+      );
+      if (timeMatch) {
+        next[field.key] = timeMatch[1].replace(/\s+/g, ' ').trim().toUpperCase();
+      }
     }
   }
 
   return next;
 }
 
-function findNextPendingField(
+export function findNextPendingField(
   requestType: RequestTypeConfig,
   collected: Record<string, string>,
   askedOptionalKeys: string[]
@@ -492,7 +510,7 @@ function findNextPendingField(
   return null;
 }
 
-function buildConfirmationText(
+export function buildConfirmationText(
   requestType: RequestTypeConfig,
   collected: Record<string, string>,
   lang: SupportedLanguage
@@ -726,15 +744,15 @@ function matchRequestType(text: string, business: BusinessConfig): RequestTypeCo
 
   for (const rt of business.requestTypes) {
     let score = 0;
-    if (norm.includes(normalizeText(rt.name))) score += 4;
+    if (containsKeyword(norm, rt.name)) score += 4;
     for (const kw of rt.keywords) {
       if (!kw) continue;
       const nkw = normalizeText(kw);
-      if (norm.includes(nkw)) {
+      if (containsKeyword(norm, nkw)) {
         score += 2;
       } else {
         const syns = GENERIC_DEVANAGARI_SYNONYMS[nkw];
-        if (syns && syns.some((s) => norm.includes(s))) {
+        if (syns && syns.some((s) => containsKeyword(norm, s))) {
           score += 2;
         }
       }
@@ -758,7 +776,8 @@ export function escalateConversationSession(
   business: BusinessConfig,
   reason: string,
   generateReqId: () => string,
-  customerMessageText?: string
+  customerMessageText?: string,
+  existingLinkedRequest?: ServiceRequestRecord | null
 ): EngineProcessResult {
   const now = new Date().toISOString();
   const lang = session.language;
@@ -787,37 +806,67 @@ export function escalateConversationSession(
     metadata: { intent: 'human_escalation', escalationReason: reason },
   });
 
+  const activeReq = session.activeRequestTypeId
+    ? business.requestTypes.find((r) => r.id === session.activeRequestTypeId) || null
+    : null;
+  const nameKey = activeReq?.fields.find((f) => /(?:^|_)name$/i.test(f.key) || f.key.toLowerCase().includes('name'))?.key;
+  const phoneKey = activeReq?.fields.find(
+    (f) => f.type === 'phone' || f.key.toLowerCase().includes('phone') || f.key.toLowerCase().includes('mobile')
+  )?.key;
+
   const collected = { ...session.collectedData };
   if (customerMessageText) {
     const phone = extractPhone(customerMessageText);
-    if (phone && !collected.mobile_number) collected.mobile_number = phone;
+    const targetPhoneKey = phoneKey || 'mobile_number';
+    if (phone && !collected[targetPhoneKey]) collected[targetPhoneKey] = phone;
     if (!collected.customer_message) collected.customer_message = customerMessageText;
   }
 
-  const reqId = session.linkedRequestId || generateReqId();
+  // Only reuse linkedRequestId when the session is already in an escalated state.
+  // Never overwrite a previously submitted request record!
+  const reuseExistingEscalation =
+    session.state === 'escalated' && Boolean(session.linkedRequestId);
+  const reqId = reuseExistingEscalation && session.linkedRequestId
+    ? session.linkedRequestId
+    : generateReqId();
+
   const customerName =
-    collected.patient_name || collected.customer_name || collected.name || 'Desk Visitor';
+    (nameKey && collected[nameKey]) ||
+    collected.patient_name ||
+    collected.customer_name ||
+    collected.name ||
+    'Desk Visitor';
   const customerPhone =
-    collected.mobile_number || collected.phone || collected.contact_number || 'Not provided yet';
+    (phoneKey && collected[phoneKey]) ||
+    collected.mobile_number ||
+    collected.phone ||
+    collected.contact_number ||
+    'Not provided yet';
+
+  const priorTimeline =
+    reuseExistingEscalation && existingLinkedRequest && existingLinkedRequest.id === reqId
+      ? existingLinkedRequest.timeline
+      : [];
 
   const requestRecord: ServiceRequestRecord = {
     id: reqId,
     businessId: business.id,
     conversationId: session.id,
-    requestTypeId: session.activeRequestTypeId || 'human_escalation',
-    requestTypeName:
-      (session.activeRequestTypeId &&
-        business.requestTypes.find((r) => r.id === session.activeRequestTypeId)?.name) ||
-      'Human Assistance Request',
+    requestTypeId: activeReq?.id || 'human_escalation',
+    requestTypeName: activeReq?.name || 'Human Assistance Request',
     customerName,
     customerPhone,
     language: lang,
     status: 'escalated',
     escalationReason: reason,
-    ownerNote: null,
+    ownerNote:
+      reuseExistingEscalation && existingLinkedRequest && existingLinkedRequest.id === reqId
+        ? existingLinkedRequest.ownerNote
+        : null,
     fields: collected,
     transcript: msgList,
     timeline: [
+      ...priorTimeline,
       {
         id: uid('tl'),
         action: 'escalated',
@@ -826,7 +875,10 @@ export function escalateConversationSession(
         timestamp: now,
       },
     ],
-    createdAt: now,
+    createdAt:
+      reuseExistingEscalation && existingLinkedRequest && existingLinkedRequest.id === reqId
+        ? existingLinkedRequest.createdAt
+        : now,
     updatedAt: now,
   };
 
@@ -848,7 +900,11 @@ export function processCustomerMessage(
   business: BusinessConfig,
   rawText: string,
   generateReqId: () => string,
-  options?: { explicitRequestTypeId?: string; explicitAction?: 'confirm' | 'cancel' }
+  options?: {
+    explicitRequestTypeId?: string;
+    explicitAction?: 'confirm' | 'cancel';
+    existingLinkedRequest?: ServiceRequestRecord | null;
+  }
 ): EngineProcessResult {
   const text = rawText.trim();
   const now = new Date().toISOString();
@@ -883,7 +939,9 @@ export function processCustomerMessage(
       workingSession,
       business,
       `Urgent keyword detected: "${urgentMatch}"`,
-      generateReqId
+      generateReqId,
+      undefined,
+      options?.existingLinkedRequest
     );
     return esc;
   }
@@ -895,7 +953,9 @@ export function processCustomerMessage(
         workingSession,
         business,
         `Customer requested human assistance ("${humanMatch}")`,
-        generateReqId
+        generateReqId,
+        undefined,
+        options?.existingLinkedRequest
       );
     }
   }
@@ -1144,7 +1204,9 @@ export function processCustomerMessage(
           if (faqRes) return faqRes;
 
           const normalizedValue =
-            pendingField.key === 'patient_name' ? normalizePatientName(text) : text;
+            pendingField.type === 'text' && /(?:^|_)name$/i.test(pendingField.key)
+              ? normalizePatientName(text)
+              : text;
 
           if (normalizedValue.length < 2) {
             return replyWith(getFieldPrompt(pendingField, workingSession.language), 'collecting_fields');
@@ -1191,11 +1253,28 @@ export function processCustomerMessage(
     }
   }
 
+  // If escalated and customer did not explicitly click a new workflow trigger, preserve escalated state
+  if (workingSession.state === 'escalated' && !options?.explicitRequestTypeId) {
+    const faqDuringEscalated = answerBusinessQuestion(text, business, workingSession.language);
+    if (faqDuringEscalated.matched) {
+      return replyWith(faqDuringEscalated.reply, 'escalated', undefined, null, faqDuringEscalated.intent);
+    }
+
+    const refLabel = workingSession.linkedRequestId ? ` (${workingSession.linkedRequestId})` : '';
+    const escalatedAck =
+      workingSession.language === 'hi'
+        ? `आपका अनुरोध${refLabel} पहले ही हमारी टीम के पास प्राथमिकता पर भेजा जा चुका है। ${business.escalationRules.callbackSlaText}। यदि आप नया अनुरोध शुरू करना चाहते हैं तो "Reset Chat" दबाएं।`
+        : workingSession.language === 'hinglish'
+          ? `Aapka request${refLabel} pehle hi hamari team ko human callback ke liye bheja ja chuka hai (${business.escalationRules.callbackSlaText}). Naya request start karne ke liye "Reset Chat" use karein.`
+          : `Your conversation${refLabel} is already flagged for human callback (${business.escalationRules.callbackSlaText}). Use "Reset Chat" if you want to start a separate request.`;
+    return replyWith(escalatedAck, 'escalated', undefined, null, 'human_escalation');
+  }
+
   // 4. Idle / Submitted state: Check explicit request type or intent match
   let matchedReqType: RequestTypeConfig | null = null;
   if (options?.explicitRequestTypeId) {
     matchedReqType = business.requestTypes.find((r) => r.id === options.explicitRequestTypeId) || null;
-  } else {
+  } else if (workingSession.state !== 'submitted' || !looksLikeQuestionOrInfoInquiry(text)) {
     matchedReqType = matchRequestType(text, business);
   }
 
@@ -1245,16 +1324,35 @@ export function processCustomerMessage(
     );
   }
 
+  const preservedTerminalState: ConversationSession['state'] =
+    workingSession.state === 'submitted' ? 'submitted' : 'idle';
+
   // 5. Check FAQ / Business Info / Hours / Services
   const faqAnswer = answerBusinessQuestion(text, business, workingSession.language);
   if (faqAnswer.matched) {
-    return replyWith(faqAnswer.reply, 'idle', undefined, null, faqAnswer.intent);
+    return replyWith(faqAnswer.reply, preservedTerminalState, undefined, null, faqAnswer.intent);
   }
 
   // 6. Greeting / General fallback
   const greetings = ['hi', 'hello', 'hey', 'namaste', 'namaskar', 'good morning', 'good evening', 'नमस्ते'];
   if (greetings.some((g) => normalizeText(text).startsWith(g))) {
-    return replyWith(createInitialGreeting(business, workingSession.language), 'idle', undefined, null, 'greeting');
+    return replyWith(
+      createInitialGreeting(business, workingSession.language),
+      preservedTerminalState,
+      undefined,
+      null,
+      'greeting'
+    );
+  }
+
+  if (workingSession.state === 'submitted' && workingSession.linkedRequestId) {
+    const submittedFollowUp =
+      workingSession.language === 'hi'
+        ? `आपका अनुरोध (${workingSession.linkedRequestId}) पहले ही सबमिट हो चुका है। आप सेवा, समय या शुल्क से जुड़े कोई भी प्रश्न पूछ सकते हैं, या नया अनुरोध शुरू कर सकते हैं।`
+        : workingSession.language === 'hinglish'
+          ? `Aapka request (${workingSession.linkedRequestId}) submit ho chuka hai. Aap timings, services ya fees pooch sakte hain, ya naya request start kar sakte hain.`
+          : `Your request (${workingSession.linkedRequestId}) has been submitted. Feel free to ask about our services, hours, or fees, or start another request anytime.`;
+    return replyWith(submittedFollowUp, 'submitted', undefined, null, 'post_submit_followup');
   }
 
   const reqNames = business.requestTypes.map((r) => r.name).join(', ') || 'a service request';

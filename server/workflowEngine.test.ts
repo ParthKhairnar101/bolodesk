@@ -5,6 +5,7 @@ import type { ConversationSession, SupportedLanguage } from './types.ts';
 import {
   createInitialGreeting,
   createLanguageSwitchMessage,
+  escalateConversationSession,
   extractPhone,
   normalizePatientName,
   processCustomerMessage,
@@ -357,4 +358,109 @@ test('Patient-name introductions are normalized without altering actual names or
   });
   const notesRes = processCustomerMessage(notesSession, business, 'I am having mild sensitivity', nextReqId);
   assert.equal(notesRes.session.collectedData.symptoms_notes, 'I am having mild sensitivity');
+});
+
+test('Post-submitted and post-escalated FAQ or thank-you turns preserve terminal session state', () => {
+  const business = createSampleBusinessConfig();
+
+  const submittedSession: ConversationSession = {
+    ...makeSession('en'),
+    state: 'submitted',
+    activeRequestTypeId: 'req_appointment',
+    linkedRequestId: 'REQ-1099',
+  };
+  const faqAfterSubmit = processCustomerMessage(submittedSession, business, 'Is parking available?', nextReqId);
+  assert.equal(faqAfterSubmit.session.state, 'submitted');
+  assert.equal(faqAfterSubmit.session.linkedRequestId, 'REQ-1099');
+
+  const thanksAfterSubmit = processCustomerMessage(submittedSession, business, 'Thank you very much!', nextReqId);
+  assert.equal(thanksAfterSubmit.session.state, 'submitted');
+  assert.equal(thanksAfterSubmit.session.linkedRequestId, 'REQ-1099');
+
+  const escalatedSession: ConversationSession = {
+    ...makeSession('en'),
+    state: 'escalated',
+    linkedRequestId: 'REQ-1098',
+  };
+  const faqAfterEscalate = processCustomerMessage(escalatedSession, business, 'What are your hours?', nextReqId);
+  assert.equal(faqAfterEscalate.session.state, 'escalated');
+  assert.equal(faqAfterEscalate.session.linkedRequestId, 'REQ-1098');
+});
+
+test('Escalating a submitted session allocates a new escalation request ID without overwriting the submitted request', () => {
+  const business = createSampleBusinessConfig();
+  const submittedSession: ConversationSession = {
+    ...makeSession('en'),
+    state: 'submitted',
+    activeRequestTypeId: 'req_appointment',
+    linkedRequestId: 'REQ-1042',
+    collectedData: {
+      patient_name: 'Asha Menon',
+      mobile_number: '9845011223',
+    },
+  };
+
+  const esc = escalateConversationSession(
+    submittedSession,
+    business,
+    'Customer needs urgent follow-up',
+    nextReqId,
+    'Please call me at 9845011223'
+  );
+  assert.equal(esc.session.state, 'escalated');
+  assert.notEqual(esc.createdOrUpdatedRequest?.id, 'REQ-1042');
+  assert.equal(esc.createdOrUpdatedRequest?.status, 'escalated');
+  assert.equal(esc.createdOrUpdatedRequest?.customerName, 'Asha Menon');
+  assert.equal(esc.createdOrUpdatedRequest?.customerPhone, '9845011223');
+});
+
+test('Time field prefill and ASCII keyword word boundaries prevent false matches', () => {
+  const business = createSampleBusinessConfig();
+  business.requestTypes = [
+    {
+      id: 'req_custom',
+      name: 'Custom Order',
+      description: 'Order inquiry',
+      keywords: ['order'],
+      confirmationLabel: 'Order Summary',
+      fields: [
+        {
+          key: 'customer_name',
+          label: 'Full Name',
+          type: 'text',
+          required: true,
+          placeholder: '',
+          options: [],
+          promptEn: 'Full name?',
+          promptHi: 'नाम?',
+          promptHinglish: 'Naam?',
+        },
+        {
+          key: 'pickup_time',
+          label: 'Pickup Time',
+          type: 'time',
+          required: true,
+          placeholder: '',
+          options: [],
+          promptEn: 'Pickup time?',
+          promptHi: 'समय?',
+          promptHinglish: 'Time?',
+        },
+      ],
+    },
+  ];
+
+  // "border" must NOT trigger keyword "order"
+  const nonMatch = processCustomerMessage(makeSession('en'), business, 'Near the border road', nextReqId);
+  assert.equal(nonMatch.session.state, 'idle');
+
+  // "order" with time pre-fills pickup_time
+  const orderMatch = processCustomerMessage(
+    makeSession('en'),
+    business,
+    'I want to place an order for 5:30 pm',
+    nextReqId
+  );
+  assert.equal(orderMatch.session.state, 'collecting_fields');
+  assert.equal(orderMatch.session.collectedData.pickup_time, '5:30 PM');
 });

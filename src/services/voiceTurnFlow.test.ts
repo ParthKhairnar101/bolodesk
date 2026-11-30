@@ -234,3 +234,105 @@ test('TTS failure during initial greeting reports error and still starts MediaRe
   // Subsequent recording attempt does not re-attempt greeting for the same session
   assert.equal(greetingHandledSessions.has('conv_tts_fail'), true);
 });
+
+test('Microphone permission denial leaves greeting unhandled and does not start recorder', async () => {
+  const greetingHandledSessions = new Set<string>();
+  const playedMessageIds = new Set<string>();
+  let recorderStarted = false;
+  let greetingPlayed = false;
+
+  await assert.rejects(
+    () =>
+      runVoiceInputStartSequence({
+        sessionId: 'conv_mic_denied',
+        greetingMessage: makeGreeting('msg_mic_denied'),
+        playedMessageIds,
+        greetingHandledSessions,
+        requestMicrophone: async () => {
+          throw new Error('Permission denied');
+        },
+        playGreeting: async () => {
+          greetingPlayed = true;
+        },
+        startMediaRecorder: () => {
+          recorderStarted = true;
+        },
+        startRecordingTimer: () => {},
+        onPlayingGreetingChange: () => {},
+        onGreetingError: () => {},
+      }),
+    /Permission denied/
+  );
+
+  assert.equal(greetingPlayed, false);
+  assert.equal(recorderStarted, false);
+  assert.equal(greetingHandledSessions.has('conv_mic_denied'), false);
+});
+
+test('Resetting conversation during greeting playback aborts start sequence and releases mic stream', async () => {
+  const greetingHandledSessions = new Set<string>();
+  const playedMessageIds = new Set<string>();
+  let stale = false;
+  let released = false;
+  let recorderStarted = false;
+
+  const res = await runVoiceInputStartSequence({
+    sessionId: 'conv_reset_mid_greeting',
+    greetingMessage: makeGreeting('msg_reset_mid'),
+    playedMessageIds,
+    greetingHandledSessions,
+    requestMicrophone: async () => ({ id: 'stream_abort' }),
+    releaseMicrophone: () => {
+      released = true;
+    },
+    playGreeting: async () => {
+      stale = true;
+    },
+    startMediaRecorder: () => {
+      recorderStarted = true;
+    },
+    startRecordingTimer: () => {},
+    onPlayingGreetingChange: () => {},
+    onGreetingError: () => {},
+    isStale: () => stale,
+  });
+
+  assert.equal(res.started, false);
+  assert.equal(res.aborted, true);
+  assert.equal(released, true);
+  assert.equal(recorderStarted, false);
+});
+
+test('Recorder initialization failure releases mic stream and propagates error', async () => {
+  const greetingHandledSessions = new Set<string>();
+  const playedMessageIds = new Set<string>();
+  let released = false;
+  let timerStarted = false;
+
+  await assert.rejects(
+    () =>
+      runVoiceInputStartSequence({
+        sessionId: 'conv_rec_err',
+        greetingMessage: null,
+        playedMessageIds,
+        greetingHandledSessions,
+        requestMicrophone: async () => ({ id: 'stream_rec_err' }),
+        releaseMicrophone: () => {
+          released = true;
+        },
+        playGreeting: async () => {},
+        startMediaRecorder: () => {
+          throw new Error('MediaRecorder unsupported');
+        },
+        startRecordingTimer: () => {
+          timerStarted = true;
+        },
+        onPlayingGreetingChange: () => {},
+        onGreetingError: () => {},
+      }),
+    /MediaRecorder unsupported/
+  );
+
+  assert.equal(released, true);
+  assert.equal(timerStarted, false);
+});

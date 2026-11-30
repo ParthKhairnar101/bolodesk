@@ -134,10 +134,15 @@ export function OwnerInboxView({
       const res = await api.performRequestAction(selectedRequest.id, action, noteValue);
       const updatedList = requests.map((r) => (r.id === res.request.id ? res.request : r));
       onRequestsUpdated(updatedList);
+      await onRefresh().catch(() => {});
       setOwnerNote('');
       setInfoPrompt('');
       setShowInfoPromptBox(false);
-      setActionFeedback(`Updated ${res.request.id} to ${STATUS_META[res.request.status].label}.`);
+      setActionFeedback(
+        action === 'request_info'
+          ? `Saved internal info request note for ${res.request.id} (manual customer contact required).`
+          : `Updated ${res.request.id} to ${STATUS_META[res.request.status].label}.`
+      );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to update request.');
     } finally {
@@ -381,86 +386,103 @@ export function OwnerInboxView({
                   )}
                 </div>
 
-                <div>
-                  <label htmlFor="owner-action-note" className="block text-xs text-[#4B5553] mb-1.5">
-                    Optional note for approval, rejection, or callback
-                  </label>
-                  <input
-                    id="owner-action-note"
-                    type="text"
-                    value={ownerNote}
-                    onChange={(e) => setOwnerNote(e.target.value)}
-                    placeholder="e.g., Confirmed 11:00 AM with Dr. Meera"
-                    className="w-full px-3.5 py-2 text-sm bg-white border border-[#E6E1D6] rounded-lg text-[#161B1A] placeholder:text-[#727B78] focus:outline-none focus:border-[#0F766E]"
-                  />
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => handleAction('approve', ownerNote)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg transition-colors cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    Approve Request
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => handleAction('reject', ownerNote)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#B91C1C] hover:text-[#B91C1C] rounded-lg transition-colors cursor-pointer"
-                  >
-                    <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                    Reject
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => setShowInfoPromptBox((v) => !v)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#0369A1] hover:text-[#0369A1] rounded-lg transition-colors cursor-pointer"
-                  >
-                    <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                    Request Additional Info
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => handleAction('mark_callback', ownerNote)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#B45309] hover:text-[#B45309] rounded-lg transition-colors cursor-pointer"
-                  >
-                    <PhoneCall className="w-3.5 h-3.5" aria-hidden="true" />
-                    Mark for Callback
-                  </button>
-                </div>
-
-                {showInfoPromptBox && (
-                  <div className="p-4 bg-white border border-[#E6E1D6] rounded-lg space-y-2.5">
-                    <label htmlFor="info-request-prompt" className="block text-xs font-medium text-[#161B1A]">
-                      What additional information do you need from the customer?
-                    </label>
-                    <div className="flex flex-col sm:flex-row gap-2">
+                {selectedRequest.status === 'approved' || selectedRequest.status === 'rejected' ? (
+                  <p className="text-xs text-[#4B5553] bg-white border border-[#E6E1D6] rounded-lg px-3.5 py-2.5">
+                    This request is finalized as{' '}
+                    <span className="font-semibold text-[#161B1A]">
+                      {STATUS_META[selectedRequest.status].label}
+                    </span>
+                    . Further status transitions are locked to keep the audit timeline consistent.
+                  </p>
+                ) : (
+                  <>
+                    <div>
+                      <label htmlFor="owner-action-note" className="block text-xs text-[#4B5553] mb-1.5">
+                        Optional internal note for approval, rejection, or callback
+                      </label>
                       <input
-                        id="info-request-prompt"
+                        id="owner-action-note"
                         type="text"
-                        value={infoPrompt}
-                        onChange={(e) => setInfoPrompt(e.target.value)}
-                        placeholder="e.g., Please share preferred exact time between 5 PM and 7 PM."
-                        className="flex-1 px-3 py-2 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg text-[#161B1A]"
+                        value={ownerNote}
+                        onChange={(e) => setOwnerNote(e.target.value)}
+                        placeholder="e.g., Confirmed 11:00 AM with Dr. Meera"
+                        className="w-full px-3.5 py-2 text-sm bg-white border border-[#E6E1D6] rounded-lg text-[#161B1A] placeholder:text-[#727B78] focus:outline-none focus:border-[#0F766E]"
                       />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
                       <button
                         type="button"
-                        disabled={submitting || !infoPrompt.trim()}
-                        onClick={() => handleAction('request_info', infoPrompt)}
-                        className="px-4 py-2 text-xs font-medium text-white bg-[#0369A1] hover:opacity-90 disabled:opacity-45 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        disabled={submitting}
+                        onClick={() => handleAction('approve', ownerNote)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
                       >
-                        Send Info Request
+                        <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        Approve Request
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => handleAction('reject', ownerNote)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#B91C1C] hover:text-[#B91C1C] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                        Reject
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => setShowInfoPromptBox((v) => !v)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#0369A1] hover:text-[#0369A1] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                        Request Additional Info
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={submitting || selectedRequest.status === 'escalated'}
+                        onClick={() => handleAction('mark_callback', ownerNote)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#B45309] hover:text-[#B45309] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <PhoneCall className="w-3.5 h-3.5" aria-hidden="true" />
+                        {selectedRequest.status === 'escalated'
+                          ? 'Already Marked for Callback'
+                          : 'Mark for Callback'}
                       </button>
                     </div>
-                  </div>
+
+                    {showInfoPromptBox && (
+                      <div className="p-4 bg-white border border-[#E6E1D6] rounded-lg space-y-2.5">
+                        <label htmlFor="info-request-prompt" className="block text-xs font-medium text-[#161B1A]">
+                          Internal note: what additional information do you need to collect from the customer?
+                        </label>
+                        <p className="text-[11px] text-[#727B78]">
+                          Internal status &amp; note only — BoloDesk does not send automated messages or calls to customers. Please contact the customer manually.
+                        </p>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            id="info-request-prompt"
+                            type="text"
+                            value={infoPrompt}
+                            onChange={(e) => setInfoPrompt(e.target.value)}
+                            placeholder="e.g., Please confirm exact preferred time between 5 PM and 7 PM."
+                            className="flex-1 px-3 py-2 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg text-[#161B1A]"
+                          />
+                          <button
+                            type="button"
+                            disabled={submitting || !infoPrompt.trim()}
+                            onClick={() => handleAction('request_info', infoPrompt)}
+                            className="px-4 py-2 text-xs font-medium text-white bg-[#0369A1] hover:opacity-90 disabled:opacity-45 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Save Internal Info Note
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 {actionError && (

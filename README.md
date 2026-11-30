@@ -10,17 +10,25 @@ BoloDesk separates configuration, voice processing, workflow execution, and stor
 
 1. **Frontend (`src/`)**: React 19, TypeScript, and Tailwind CSS v4 unified across three interfaces:
    - **Customer Voice Desk** (`src/components/CustomerVoiceDeskView.tsx`): Turn-based voice capture (browser `MediaRecorder` → mono 16 kHz PCM WAV conversion via Web Audio `OfflineAudioContext` in `src/services/voiceAdapter.ts`), editable transcript review before submission, automatic spoken assistant responses with manual replay, mid-conversation language switching, live request field collection, review/confirm summary, human escalation, and a visible text-input fallback.
-   - **Owner Request Inbox** (`src/components/OwnerInboxView.tsx`): Filterable request management console showing customer details, extracted fields, full conversation transcripts, action timelines, and owner actions (`Approve`, `Reject`, `Request Additional Info`, `Mark for Callback`).
+   - **Owner Request Inbox** (`src/components/OwnerInboxView.tsx`): Filterable request management console showing customer details, extracted fields, full conversation transcripts, action timelines, and owner actions (`Approve Request`, `Reject`, `Request Additional Info` as an internal note/status requiring manual customer follow-up, and `Mark for Callback`).
    - **Business Setup** (`src/components/BusinessSetupView.tsx`): Configuration editor for business profile, supported languages, services, operating hours, FAQs, custom request types with required/optional fields, and human intervention rules.
 
-2. **Backend (`server.ts`, `server/`)**: Express REST API + Sarvam voice proxy + deterministic workflow engine:
+2. **Backend (`server.ts`, `server/`, `shared/`)**: Express REST API + Sarvam voice proxy + deterministic workflow engine:
    - `server/sarvamVoice.ts`: Server-side integration with Sarvam AI synchronous REST APIs (**Saaras v4** `saaras:v4` for speech-to-text and **Bulbul v4 Flash** `bulbul:v4-flash` for text-to-speech), including WAV header/size/duration validation. `SARVAM_API_KEY` stays strictly on the server.
-   - `server/workflowEngine.ts`: Config-driven deterministic conversational state machine (`idle` → `collecting_fields` → `awaiting_confirmation` → `submitted` / `escalated`). Reads directly from the active business configuration in SQLite.
-   - `server/routes.ts`: Validated REST endpoints for voice transcription/synthesis, business setup, desk sessions, and owner inbox actions.
+   - `server/workflowEngine.ts`: Config-driven deterministic conversational state machine (`idle` → `collecting_fields` → `awaiting_confirmation` → `submitted` / `escalated`). Reads directly from the conversation's configured business in SQLite.
+   - `server/routes.ts` & `shared/businessValidation.ts`: Validated REST endpoints for voice transcription/synthesis, business setup, desk sessions, and owner inbox actions.
 
 3. **Persistence (`server/db.ts`)**: SQLite via `better-sqlite3` with WAL mode enabled.
    - Automatically initializes tables (`businesses`, `conversations`, `service_requests`) and seeds one realistic sample business (**Arogya Care Dental & Diagnostics**) plus three initial requests on first boot.
    - The application starts cleanly even when `SARVAM_API_KEY` is absent (voice features show an unconfigured notice while text workflows remain fully operational).
+
+---
+
+## Prototype Scope & Current Limitations
+
+- **Hackathon / Local Demo Prototype**: BoloDesk is designed for local or single-tenant demonstration and does not include user authentication, multi-tenant role-based login, or production access control.
+- **No Outbound Telephony, Messaging, or Calendar Sync**: BoloDesk does not place phone calls, send SMS/WhatsApp messages, or sync external booking calendars. In **Owner Request Inbox**, **Request Additional Info** records an internal status (`needs_info`) and owner follow-up note so staff know what to ask when contacting the customer manually.
+- **Deterministic Config-Driven Workflows**: Conversations follow configured business rules, FAQs, keywords, and field schemas rather than an open-ended general LLM reasoner.
 
 ---
 
@@ -89,9 +97,15 @@ SQLite data is persisted in `./data/bolodesk.db` on your host machine and surviv
    npm run dev
    ```
 
-4. Or build and run in production mode:
+4. Run offline tests, type-check, and production build:
    ```bash
+   npm test
+   npm run lint
    npm run build
+   ```
+
+5. Start the built server in production mode:
+   ```bash
    npm start
    ```
 
@@ -103,12 +117,16 @@ Open [http://localhost:3000](http://localhost:3000).
 
 - `GET /api/health` — Server and SQLite health check
 - `GET /api/voice/status` — Voice configuration status (`configured`, model IDs, recording limits; never exposes secrets)
-- `POST /api/voice/transcribe` — Accepts memory-uploaded mono 16 kHz PCM WAV audio (`audio` field, max 2 MB / 28s) and transcribes via Sarvam `saaras:v4`
-- `POST /api/voice/synthesize` — Synthesizes the latest assistant reply via Sarvam `bulbul:v4-flash` and returns base64 WAV audio
+- `POST /api/voice/transcribe` — Accepts memory-uploaded mono 16 kHz PCM WAV audio (`audio` field, max 2 MB / 28s, optional `conversationId`) and transcribes via Sarvam `saaras:v4`
+- `POST /api/voice/synthesize` — Synthesizes assistant replies via Sarvam `bulbul:v4-flash` and returns base64 WAV audio
 - `GET /api/business` — Fetch active business configuration
+- `GET /api/businesses` — List configured business profiles and the active business ID
 - `PUT /api/business` — Save updated business configuration
+- `POST /api/businesses` — Create and activate a new business profile
+- `POST /api/businesses/:id/activate` — Switch the active business profile
 - `POST /api/business/reset-sample` — Restore default sample business data
 - `POST /api/desk/conversations` — Start a new customer conversation session
+- `GET /api/desk/conversations/:id` — Fetch an existing conversation session
 - `POST /api/desk/conversations/:id/message` — Process customer message through generic workflow engine
 - `POST /api/desk/conversations/:id/language` — Switch active conversation language mid-session
 - `POST /api/desk/conversations/:id/fields` — Update collected draft fields

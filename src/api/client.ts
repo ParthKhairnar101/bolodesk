@@ -32,11 +32,15 @@ export const api = {
 
   async transcribeAudio(
     audioBlob: Blob,
-    languageHint: SupportedLanguage | 'auto'
+    languageHint: SupportedLanguage | 'auto',
+    conversationId?: string
   ): Promise<VoiceTranscribeResponse> {
     const form = new FormData();
     form.append('audio', audioBlob, 'recording.wav');
     form.append('languageHint', languageHint);
+    if (conversationId) {
+      form.append('conversationId', conversationId);
+    }
 
     const res = await fetch('/api/voice/transcribe', {
       method: 'POST',

@@ -17,6 +17,13 @@ export function getDatabasePath(): string {
   return path.resolve(process.cwd(), 'data', 'bolodesk.db');
 }
 
+export function closeDb(): void {
+  if (dbInstance) {
+    dbInstance.close();
+    dbInstance = null;
+  }
+}
+
 export function getDb(): Database.Database {
   if (dbInstance) {
     return dbInstance;
@@ -737,6 +744,17 @@ export function getActiveBusiness(): BusinessConfig {
   return JSON.parse(row.config_json) as BusinessConfig;
 }
 
+export function getBusinessById(id: string): BusinessConfig | null {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT config_json FROM businesses WHERE id = ?')
+    .get(id) as { config_json: string } | undefined;
+  if (!row) {
+    return null;
+  }
+  return JSON.parse(row.config_json) as BusinessConfig;
+}
+
 export function listBusinesses(): BusinessConfig[] {
   const db = getDb();
   const rows = db
@@ -926,9 +944,26 @@ export function saveServiceRequest(req: ServiceRequestRecord): ServiceRequestRec
 
 export function generateRequestId(): string {
   const db = getDb();
-  const row = db.prepare('SELECT COUNT(*) as count FROM service_requests').get() as { count: number };
-  const num = 1040 + row.count + 1;
-  return `REQ-${num}`;
+  const rows = db.prepare('SELECT id FROM service_requests').all() as Array<{ id: string }>;
+  const existingIds = new Set<string>();
+  let maxNum = 1040;
+
+  for (const row of rows) {
+    existingIds.add(row.id);
+    const match = /^REQ-(\d+)$/i.exec(row.id.trim());
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+
+  let candidateNum = maxNum + 1;
+  while (existingIds.has(`REQ-${candidateNum}`)) {
+    candidateNum += 1;
+  }
+  return `REQ-${candidateNum}`;
 }
 
 function mapConversationRow(row: Record<string, string | null>): ConversationSession {
