@@ -94,6 +94,7 @@ export function getDb(): Database.Database {
 
   dbInstance = db;
   seedInitialDataIfEmpty(db);
+  migrateSeededArogyaBusinessIfNeeded(db);
   return db;
 }
 
@@ -162,7 +163,25 @@ export function createSampleBusinessConfig(): BusinessConfig {
           'सामान्य डेंटल कंसल्टेशन शुल्क 400 रुपये है, जिसमें पूरी मौखिक जाँच और उपचार का अनुमान शामिल है। आवश्यकता पड़ने पर डिजिटल एक्स-रे का शुल्क 350 रुपये है।',
         answerHinglish:
           'General dental consultation fee Rs. 400 hai, jisme full oral check-up aur treatment estimate shamil hai. Agar digital X-ray ki zaroorat ho toh woh Rs. 350 ka hota hai.',
-        keywords: ['fee', 'fees', 'price', 'cost', 'charge', 'charges', 'kitna', 'paisa', 'kharcha', 'rupees'],
+        keywords: [
+          'fee',
+          'fees',
+          'price',
+          'cost',
+          'charge',
+          'charges',
+          'kitna',
+          'paisa',
+          'kharcha',
+          'rupees',
+          'परामर्श',
+          'शुल्क',
+          'फीस',
+          'कितना',
+          'कितनी',
+          'कंसल्टेशन',
+          'डॉक्टर फीस',
+        ],
       },
       {
         id: 'faq_walkin',
@@ -346,6 +365,80 @@ export function createSampleBusinessConfig(): BusinessConfig {
     },
     updatedAt: now,
   };
+}
+
+function migrateSeededArogyaBusinessIfNeeded(db: Database.Database): void {
+  const row = db
+    .prepare('SELECT config_json FROM businesses WHERE id = ?')
+    .get('biz_arogya_dental') as { config_json: string } | undefined;
+  if (!row) {
+    return;
+  }
+
+  let saved: BusinessConfig;
+  try {
+    saved = JSON.parse(row.config_json) as BusinessConfig;
+  } catch {
+    return;
+  }
+
+  if (!Array.isArray(saved.faqs)) {
+    return;
+  }
+
+  const sample = createSampleBusinessConfig();
+  const sampleFaqsById = new Map(sample.faqs.map((faq) => [faq.id, faq]));
+  let changed = false;
+
+  const updatedFaqs = saved.faqs.map((faq) => {
+    const sampleFaq = sampleFaqsById.get(faq.id);
+    if (!sampleFaq) {
+      return faq;
+    }
+
+    let faqChanged = false;
+    const nextFaq = { ...faq };
+
+    // Only fill localized answers if missing/empty; never overwrite owner-edited answers
+    if (!nextFaq.answerHi?.trim() && sampleFaq.answerHi) {
+      nextFaq.answerHi = sampleFaq.answerHi;
+      faqChanged = true;
+    }
+    if (!nextFaq.answerHinglish?.trim() && sampleFaq.answerHinglish) {
+      nextFaq.answerHinglish = sampleFaq.answerHinglish;
+      faqChanged = true;
+    }
+
+    // Only append new non-ASCII / Devanagari keywords missing from the seeded FAQ
+    const existingKeywords = Array.isArray(nextFaq.keywords) ? nextFaq.keywords : [];
+    const existingSet = new Set(existingKeywords.map((k) => k.trim().toLowerCase()));
+    const missingLocalizedKeywords = sampleFaq.keywords.filter(
+      (kw) => /[^\x00-\x7F]/.test(kw) && !existingSet.has(kw.trim().toLowerCase())
+    );
+    if (missingLocalizedKeywords.length > 0) {
+      nextFaq.keywords = [...existingKeywords, ...missingLocalizedKeywords];
+      faqChanged = true;
+    }
+
+    if (faqChanged) {
+      changed = true;
+      return nextFaq;
+    }
+    return faq;
+  });
+
+  if (!changed) {
+    return;
+  }
+
+  const nextConfig: BusinessConfig = {
+    ...saved,
+    faqs: updatedFaqs,
+  };
+  db.prepare('UPDATE businesses SET config_json = ? WHERE id = ?').run(
+    JSON.stringify(nextConfig),
+    'biz_arogya_dental'
+  );
 }
 
 function seedInitialDataIfEmpty(db: Database.Database): void {

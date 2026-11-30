@@ -758,3 +758,251 @@ test('5. Direct pending date field normalizes relative dates (kal/कल/tomorro
     assert.equal(res.session.pendingFieldKey, 'preferred_slot');
   }
 });
+
+test('Live-voice 1: Combined patient name and phone utterances extract clean name and phone without re-asking phone', () => {
+  const business = createSampleBusinessConfig();
+
+  assert.equal(
+    normalizePatientName('My name is Ravi Verma and my mobile number is 9587643210.'),
+    'Ravi Verma'
+  );
+  assert.equal(
+    normalizePatientName('Ravi Verma, my phone number is 9587643210'),
+    'Ravi Verma'
+  );
+  assert.equal(
+    normalizePatientName('Mera naam Ravi Verma hai aur mera mobile number 9587643210 hai'),
+    'Ravi Verma'
+  );
+  assert.equal(
+    normalizePatientName('मेरा नाम रवि वर्मा है और मेरा मोबाइल नंबर 9587643210 है।'),
+    'रवि वर्मा'
+  );
+  // Legitimate names without contact clauses stay completely intact
+  assert.equal(normalizePatientName('Dr. R. K. Nair'), 'Dr. R. K. Nair');
+  assert.equal(normalizePatientName('Ananya Deshmukh'), 'Ananya Deshmukh');
+
+  // Full workflow test: English combined name + phone
+  const enStart = makeSessionAtField('en', 'patient_name');
+  const enRes = processCustomerMessage(
+    enStart,
+    business,
+    'My name is Ravi Verma and my mobile number is 9587643210.',
+    nextReqId
+  );
+  assert.equal(enRes.session.collectedData.patient_name, 'Ravi Verma');
+  assert.equal(enRes.session.collectedData.mobile_number, '9587643210');
+  assert.equal(enRes.session.pendingFieldKey, 'service_name');
+
+  // Full workflow test: Hinglish combined name + phone
+  const hiStart = makeSessionAtField('hinglish', 'patient_name');
+  const hiRes = processCustomerMessage(
+    hiStart,
+    business,
+    'Mera naam Ravi Verma hai aur mera number 9587643210 hai',
+    nextReqId
+  );
+  assert.equal(hiRes.session.collectedData.patient_name, 'Ravi Verma');
+  assert.equal(hiRes.session.collectedData.mobile_number, '9587643210');
+  assert.equal(hiRes.session.pendingFieldKey, 'service_name');
+});
+
+test('Live-voice 2: Natural relative date utterances normalize to Tomorrow/Today while preserving independent time slot and avoiding negated dates', () => {
+  const business = createSampleBusinessConfig();
+
+  assert.equal(normalizeDateAnswer('For tomorrow evening, please.'), 'Tomorrow');
+  assert.equal(normalizeDateAnswer('for tomorrow'), 'Tomorrow');
+  assert.equal(normalizeDateAnswer('tomorrow please'), 'Tomorrow');
+  assert.equal(normalizeDateAnswer('kal shaam'), 'Tomorrow');
+  assert.equal(normalizeDateAnswer('आज सुबह'), 'Today');
+  assert.equal(normalizeDateAnswer('not tomorrow'), 'not tomorrow');
+  assert.equal(normalizeDateAnswer('kal nahi'), 'kal nahi');
+  assert.equal(normalizeDateAnswer('day after tomorrow'), 'day after tomorrow');
+  assert.equal(normalizeDateAnswer('15 Dec'), '15 Dec');
+  assert.equal(normalizeDateAnswer('Wednesday'), 'Wednesday');
+
+  // Exact observed live-voice utterance when preferred_date is pending
+  const dateSession = makeSessionAtField('en', 'preferred_date', {
+    patient_name: 'Ravi Verma',
+    mobile_number: '9587643210',
+    service_name: 'Root Canal Assessment',
+  });
+  const res = processCustomerMessage(dateSession, business, 'For tomorrow evening, please.', nextReqId);
+  assert.equal(res.session.collectedData.preferred_date, 'Tomorrow');
+  assert.equal(res.session.collectedData.preferred_slot, 'Evening (4:30 PM - 8:00 PM)');
+  assert.equal(res.session.pendingFieldKey, 'symptoms_notes');
+
+  // Hinglish "kal shaam" populates Tomorrow + Evening independently
+  const kalShaamRes = processCustomerMessage(dateSession, business, 'kal shaam', nextReqId);
+  assert.equal(kalShaamRes.session.collectedData.preferred_date, 'Tomorrow');
+  assert.equal(kalShaamRes.session.collectedData.preferred_slot, 'Evening (4:30 PM - 8:00 PM)');
+
+  // Negated relative date does NOT normalize to Tomorrow
+  const negRes = processCustomerMessage(dateSession, business, 'not tomorrow, Wednesday', nextReqId);
+  assert.equal(negRes.session.collectedData.preferred_date, 'not tomorrow, Wednesday');
+});
+
+test('Live-voice 3: Optional skip punctuation variants omit fields consistently, required fields cannot be skipped, and boolean No is preserved', () => {
+  const business = createSampleBusinessConfig();
+  const baseCollected = {
+    patient_name: 'Ravi Verma',
+    mobile_number: '9587643210',
+    service_name: 'Teeth Cleaning & Polishing',
+    preferred_date: 'Tomorrow',
+    preferred_slot: 'Evening (4:30 PM - 8:00 PM)',
+  };
+
+  // Punctuation and phrasing variants on optional text field (symptoms_notes)
+  for (const phrase of ['Skip', 'Skip.', 'skip!', 'please skip', 'none', 'no symptoms', 'rehne do', 'छोड़ो।']) {
+    const start = makeSessionAtField('en', 'symptoms_notes', baseCollected, ['symptoms_notes']);
+    const res = processCustomerMessage(start, business, phrase, nextReqId);
+    assert.equal(res.session.collectedData.symptoms_notes, undefined, `"${phrase}" must omit symptoms_notes`);
+    assert.equal(res.session.pendingFieldKey, 'first_visit', `"${phrase}" should advance to first_visit`);
+  }
+
+  // Skipping optional select field (first_visit) with "Skip." omits it from confirmation & submitted request
+  const firstVisitSkipStart = makeSessionAtField('en', 'first_visit', baseCollected, ['symptoms_notes', 'first_visit']);
+  const firstVisitSkip = processCustomerMessage(firstVisitSkipStart, business, 'Skip.', nextReqId);
+  assert.equal(firstVisitSkip.session.state, 'awaiting_confirmation');
+  assert.equal(firstVisitSkip.session.collectedData.first_visit, undefined);
+  assert.equal(firstVisitSkip.session.collectedData.symptoms_notes, undefined);
+  const confirmText = firstVisitSkip.session.messages[firstVisitSkip.session.messages.length - 1]?.content || '';
+  assert.doesNotMatch(confirmText, /Symptoms or Notes/i);
+  assert.doesNotMatch(confirmText, /First Visit/i);
+
+  const submitted = processCustomerMessage(firstVisitSkip.session, business, 'Yes', nextReqId);
+  assert.equal(submitted.session.state, 'submitted');
+  assert.equal(submitted.createdOrUpdatedRequest?.fields.symptoms_notes, undefined);
+  assert.equal(submitted.createdOrUpdatedRequest?.fields.first_visit, undefined);
+
+  // Boolean "No" and "नहीं" on first_visit must still store "No"
+  for (const noAnswer of ['No', 'No.', 'नहीं']) {
+    const start = makeSessionAtField('en', 'first_visit', baseCollected, ['symptoms_notes', 'first_visit']);
+    const res = processCustomerMessage(start, business, noAnswer, nextReqId);
+    assert.equal(res.session.state, 'awaiting_confirmation');
+    assert.equal(res.session.collectedData.first_visit, 'No');
+  }
+
+  // Required fields cannot be bypassed with Skip
+  for (const [reqKey, collected] of [
+    ['patient_name', {}],
+    ['service_name', { patient_name: 'Ravi Verma', mobile_number: '9587643210' }],
+  ] as const) {
+    const reqStart = makeSessionAtField('en', reqKey, { ...collected });
+    const reqRes = processCustomerMessage(reqStart, business, 'Skip.', nextReqId);
+    assert.equal(reqRes.session.state, 'collecting_fields');
+    assert.equal(reqRes.session.pendingFieldKey, reqKey, `Required field "${reqKey}" must remain pending`);
+    assert.equal(reqRes.session.collectedData[reqKey], undefined);
+  }
+});
+
+test('Live-voice 4: Service-specific pricing queries take priority over generic consultation fee FAQ and handle missing prices', () => {
+  const business = createSampleBusinessConfig();
+
+  for (const [query, expectedName, expectedPrice] of [
+    ['Root canal charges?', 'Root Canal Assessment', 'Rs. 4,500 onwards'],
+    ['How much does a root canal cost?', 'Root Canal Assessment', 'Rs. 4,500 onwards'],
+    ['What is the price of RCT?', 'Root Canal Assessment', 'Rs. 4,500 onwards'],
+    ['Root Canal के charges कितने हैं?', 'Root Canal Assessment', 'Rs. 4,500 onwards'],
+    ['Teeth cleaning fees?', 'Teeth Cleaning & Polishing', 'Rs. 1,200'],
+  ] as const) {
+    const res = processCustomerMessage(makeSession('en'), business, query, nextReqId);
+    const reply = res.session.messages[res.session.messages.length - 1]?.content || '';
+    assert.ok(reply.includes(expectedName), `Query "${query}" should mention ${expectedName}`);
+    assert.ok(reply.includes(expectedPrice), `Query "${query}" should include ${expectedPrice}`);
+    assert.doesNotMatch(reply, /Rs\. 400/);
+  }
+
+  // Generic consultation fee question still returns the consultation-fee FAQ
+  const genericFeeRes = processCustomerMessage(
+    makeSession('en'),
+    business,
+    'What is the consultation fee?',
+    nextReqId
+  );
+  const genericReply = genericFeeRes.session.messages[genericFeeRes.session.messages.length - 1]?.content || '';
+  assert.match(genericReply, /Rs\. 400/);
+  assert.match(genericReply, /Rs\. 350/);
+
+  // Service with unconfigured price must NOT substitute generic Rs. 400 fee; offers human assistance
+  const missingPriceBusiness = {
+    ...business,
+    services: business.services.map((s) =>
+      s.id === 'srv_root_canal' ? { ...s, price: '' } : s
+    ),
+  };
+  const missingRes = processCustomerMessage(
+    makeSession('en'),
+    missingPriceBusiness,
+    'Root canal charges?',
+    nextReqId
+  );
+  const missingMsg = missingRes.session.messages[missingRes.session.messages.length - 1];
+  assert.equal(missingMsg?.metadata?.intent, 'service_price_unavailable');
+  assert.doesNotMatch(missingMsg?.content || '', /Rs\. 400/);
+  assert.match(missingMsg?.content || '', /not currently listed/i);
+  assert.match(missingMsg?.content || '', /Human Assistance|team member/i);
+});
+
+test('Live-voice 5: Hindi consultation-fee query matches localized FAQ even with legacy English-only saved keywords', () => {
+  const sampleBusiness = createSampleBusinessConfig();
+
+  // Works on fresh seeded business config
+  const freshRes = processCustomerMessage(
+    makeSession('en'),
+    sampleBusiness,
+    'और मुझे परामर्श शुल्क कितना है?',
+    nextReqId
+  );
+  const freshMsg = freshRes.session.messages[freshRes.session.messages.length - 1];
+  assert.equal(freshRes.session.language, 'hi');
+  assert.equal(freshMsg?.metadata?.intent, 'faq');
+  assert.match(freshMsg?.content || '', /सामान्य डेंटल कंसल्टेशन शुल्क 400 रुपये है/);
+
+  // Works on previously saved SQLite-style business config whose faq_fee still has English-only keywords
+  const savedLegacyKeywordsBusiness = {
+    ...sampleBusiness,
+    faqs: sampleBusiness.faqs.map((faq) =>
+      faq.id === 'faq_fee'
+        ? {
+            ...faq,
+            keywords: ['fee', 'fees', 'price', 'cost', 'charge', 'charges', 'kitna', 'paisa', 'kharcha', 'rupees'],
+          }
+        : faq
+    ),
+  };
+  const legacyRes = processCustomerMessage(
+    makeSession('en'),
+    savedLegacyKeywordsBusiness,
+    'और मुझे परामर्श शुल्क कितना है?',
+    nextReqId
+  );
+  const legacyMsg = legacyRes.session.messages[legacyRes.session.messages.length - 1];
+  assert.equal(legacyRes.session.language, 'hi');
+  assert.equal(legacyMsg?.metadata?.intent, 'faq');
+  assert.match(legacyMsg?.content || '', /सामान्य डेंटल कंसल्टेशन शुल्क 400 रुपये है/);
+
+  // Doctor fee Hindi query also matches
+  const doctorFeeRes = processCustomerMessage(
+    makeSession('en'),
+    savedLegacyKeywordsBusiness,
+    'डॉक्टर फीस कितनी है?',
+    nextReqId
+  );
+  assert.match(
+    doctorFeeRes.session.messages[doctorFeeRes.session.messages.length - 1]?.content || '',
+    /सामान्य डेंटल कंसल्टेशन शुल्क 400 रुपये है/
+  );
+
+  // Hinglish fee question continues to return answerHinglish
+  const hinglishRes = processCustomerMessage(
+    makeSession('hinglish'),
+    savedLegacyKeywordsBusiness,
+    'Consultation fee kitna hai?',
+    nextReqId
+  );
+  assert.match(
+    hinglishRes.session.messages[hinglishRes.session.messages.length - 1]?.content || '',
+    /General dental consultation fee Rs\. 400 hai/
+  );
+});

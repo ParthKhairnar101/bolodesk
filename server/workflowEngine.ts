@@ -43,7 +43,11 @@ const EXPLICIT_CANCEL_PHRASES = [
 ];
 
 const EXPLICIT_SKIP_WORDS = [
-  'skip', 'rehne do', 'chhodo', 'छोड़ें', 'छोड़ो',
+  'skip', 'skip it', 'skip this', 'skip for now', 'pass', 'leave it', 'leave blank',
+  'rehne do', 'rehne dijiye', 'rehne de', 'chhodo', 'chhod do', 'chhod dijiye',
+  'skip karo', 'skip kijiye', 'aage badho', 'aage badhein',
+  'छोड़ें', 'छोड़ो', 'छोड़ दो', 'छोड़ दीजिए', 'रहने दें', 'रहने दो', 'रहने दीजिए',
+  'स्किप', 'स्किप करें', 'स्किप करो', 'आगे बढ़ें', 'आगे बढ़ो',
 ];
 
 export function detectLanguageFromText(
@@ -228,23 +232,35 @@ function isExplicitCancellation(text: string): boolean {
   });
 }
 
+function cleanPhraseForComparison(text: string): string {
+  return normalizeText(text)
+    .replace(/^[,\s.!?।;:'"‘’“”()\-]+|[,\s.!?।;:'"‘’“”()\-]+$/gu, '')
+    .replace(/[,\s.!?।;:'"‘’“”()\-]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function isExplicitSkip(text: string): boolean {
-  const norm = normalizeText(text);
-  return EXPLICIT_SKIP_WORDS.some((w) => {
-    const nw = normalizeText(w);
-    return norm === nw || norm.startsWith(`${nw} `) || norm.endsWith(` ${nw}`);
-  });
+  let cleaned = cleanPhraseForComparison(text);
+  if (!cleaned) return false;
+  cleaned = cleaned
+    .replace(/^(?:(?:ok|okay|haan|han|ji|yes|just|please|kindly|जी|हाँ|कृपया)\s+)+/iu, '')
+    .replace(/(?:\s+(?:please|kindly|for now|जी|कृपया))+$/iu, '')
+    .trim();
+  if (!cleaned) return false;
+  return EXPLICIT_SKIP_WORDS.some((w) => cleaned === normalizeText(w));
 }
 
 const QUESTION_INQUIRY_CUES = new Set([
   'what', 'when', 'where', 'which', 'how', 'who',
   'timing', 'timings', 'hours', 'schedule', 'open', 'close', 'closed',
-  'fee', 'fees', 'price', 'prices', 'cost', 'charge', 'charges',
+  'fee', 'fees', 'price', 'prices', 'cost', 'charge', 'charges', 'rate', 'rates',
   'parking', 'address', 'location', 'payment', 'upi', 'gpay', 'phonepe', 'insurance', 'walkin', 'walk-in',
   'kya', 'kab', 'kahan', 'kidhar', 'kitna', 'kitne', 'kitni', 'kaise', 'kaun',
   'batao', 'bataiye', 'bataye', 'samay', 'khula', 'band', 'paisa', 'paise', 'kharcha',
   'क्या', 'कब', 'कहाँ', 'कहां', 'कितना', 'कितने', 'कितनी', 'कैसे', 'कौन',
-  'बताओ', 'बताइए', 'बताएं', 'समय', 'खुला', 'बंद', 'शुल्क', 'फीस', 'पता', 'पार्किंग',
+  'बताओ', 'बताइए', 'बताएं', 'समय', 'खुला', 'बंद', 'शुल्क', 'फीस', 'परामर्श', 'कंसल्टेशन',
+  'कीमत', 'दाम', 'चार्ज', 'चार्जेस', 'पता', 'पार्किंग',
 ]);
 
 const QUESTION_PHRASE_CUES = [
@@ -274,13 +290,13 @@ function isOptionalNegativeOrSkip(text: string): boolean {
   if (looksLikeQuestionOrInfoInquiry(text)) {
     return false;
   }
-  const norm = normalizeText(text).replace(/^[,\s.।!]+|[,\s.।!]+$/g, '');
+  const norm = cleanPhraseForComparison(text);
   if (!norm) return false;
 
   const exactNegativeOrSkip = new Set([
-    'no', 'none', 'na', 'n/a', 'nothing', 'nope', 'no thanks', 'no thank you',
-    'no symptoms', 'no symptom', 'no notes', 'no note', 'no problem', 'no pain',
-    'nothing else', 'nahi', 'nahi hai', 'nahin', 'nai', 'koi nahi', 'kuch nahi',
+    'no', 'none', 'na', 'n/a', 'nothing', 'nothing else', 'nothing to add', 'nope',
+    'no thanks', 'no thank you', 'no symptoms', 'no symptom', 'no notes', 'no note',
+    'no problem', 'no pain', 'nahi', 'nahi hai', 'nahin', 'nai', 'koi nahi', 'kuch nahi',
     'koi problem nahi', 'koi dikkat nahi', 'koi dard nahi', 'bas itna hi',
     'नहीं', 'नहीं है', 'कुछ नहीं', 'कोई नहीं', 'कोई समस्या नहीं', 'कोई दर्द नहीं',
   ]);
@@ -290,9 +306,9 @@ function isOptionalNegativeOrSkip(text: string): boolean {
 
   // Phrases like "नहीं बस teeth cleaning का ही appointment करना है", "nahi bas...", "no just..."
   const leadingNegativePrefixes = [
-    'no ', 'no, ', 'nope ', 'nothing ', 'none ',
-    'nahi ', 'nahi, ', 'nahin ', 'nai ',
-    'नहीं ', 'नहीं, ',
+    'no ', 'nope ', 'nothing ', 'none ',
+    'nahi ', 'nahin ', 'nai ',
+    'नहीं ',
   ];
   return leadingNegativePrefixes.some((p) => norm.startsWith(p));
 }
@@ -354,7 +370,27 @@ export function normalizePatientName(rawText: string): string {
     }
   }
 
-  if (!matchedPrefix) {
+  // Strip trailing contact/phone clauses (e.g., "and my mobile number is 9587643210") without touching legitimate names
+  const contactClausePatterns: RegExp[] = [
+    /(?:[,;.\-–—]*\s*(?:\b(?:and|aur)\b|&)\s+|\s*[,;.\-–—]+\s*|\s+)(?:(?:my|mera|meri|apna|the)\s+)?(?:mobile|phone|contact|whatsapp|cell)\s*(?:no\.?|number|num)?\s*(?:is|hai|:|=)?\s*(?:\+?91[\s-]?)?(?:[6-9]\d{4,}|\+?\d[\d\s\-]{6,})(?:\s+(?:hai|hain|hoon|hu|है|हूँ|हूं))?[\s.!?,।]*$/iu,
+    /(?:[,;.\-–—]*\s*(?:\b(?:and|aur)\b|&)\s+|\s*[,;.\-–—]+\s*|\s+)(?:(?:my|mera|meri|apna|the)\s+)(?:no\.?|number|num)\s*(?:is|hai|:|=)?\s*(?:\+?91[\s-]?)?(?:[6-9]\d{4,}|\+?\d[\d\s\-]{6,})(?:\s+(?:hai|hain|hoon|hu|है|हूँ|हूं))?[\s.!?,।]*$/iu,
+    /(?:[,;.\-–—]*\s*(?:\b(?:and|aur)\b|&)\s+|\s*[,;.\-–—]+\s*)(?:no\.?|number|num)\s*(?:is|hai|:|=)\s*(?:\+?91[\s-]?)?(?:[6-9]\d{4,}|\+?\d[\d\s\-]{6,})(?:\s+(?:hai|hain|hoon|hu|है|हूँ|हूं))?[\s.!?,।]*$/iu,
+    /(?:[,;.\-–—]*\s*(?:\b(?:and|aur)\b|&)\s+|\s*[,;.\-–—]+\s*|\s+)(?:call|reach|contact)\s+me\s+(?:at|on)\s+.*$/iu,
+    /(?:[,;.\-–—]*\s*(?:और|तथा)\s+|\s*[,;.\-–—]+\s*|\s+)(?:(?:मेरा|मेरी|अपना)\s+)?(?:मोबाइल|फ़ोन|फोन|संपर्क|व्हाट्सएप)\s*(?:नंबर|नं\.?|संख्या)?\s*(?:है|:|=)?\s*(?:\+?91[\s-]?)?(?:[6-9]\d{4,}|\+?\d[\d\s\-]{6,})(?:\s+(?:hai|hain|hoon|hu|है|हूँ|हूं))?[\s.!?,।]*$/iu,
+    /(?:[,;.\-–—]*\s*(?:और|तथा)\s+|\s*[,;.\-–—]+\s*|\s+)(?:(?:मेरा|मेरी|अपना)\s+)(?:नंबर|नं\.?|संख्या)\s*(?:है|:|=)?\s*(?:\+?91[\s-]?)?(?:[6-9]\d{4,}|\+?\d[\d\s\-]{6,})(?:\s+(?:hai|hain|hoon|hu|है|हूँ|हूं))?[\s.!?,।]*$/iu,
+    /(?:^|[,;.\-–—\s]+)(?:\+?91[\s-]?)?(?:[6-9]\d{9}|[6-9]\d{4}[\s-]\d{5}|[6-9]\d{2}[\s-]\d{3}[\s-]\d{4})[\s.!?,।]*$/u,
+  ];
+
+  let strippedContactClause = false;
+  for (const clauseRe of contactClausePatterns) {
+    const nextCleaned = cleaned.replace(clauseRe, '').trim();
+    if (nextCleaned !== cleaned.trim()) {
+      cleaned = nextCleaned;
+      strippedContactClause = true;
+    }
+  }
+
+  if (!matchedPrefix && !strippedContactClause) {
     return trimmed;
   }
 
@@ -364,7 +400,7 @@ export function normalizePatientName(rawText: string): string {
     .replace(/[\s,:;\-–—"'‘’“”।.!?]+$/u, '')
     .trim();
 
-  if (indicTrailingAux && cleaned) {
+  if ((indicTrailingAux || strippedContactClause) && cleaned) {
     cleaned = cleaned
       .replace(/\s+(?:hai|hain|hoon|hu|है|हूँ|हूं|ਹੈ|ਹਾਂ)$/iu, '')
       .replace(/[\s,:;\-–—"'‘’“”।.!?]+$/u, '')
@@ -372,6 +408,16 @@ export function normalizePatientName(rawText: string): string {
   }
 
   return cleaned;
+}
+
+function hasNegatedRelativeDate(text: string): boolean {
+  const norm = normalizeText(text);
+  if (!norm) return false;
+  return (
+    /\b(?:not|no|don'?t|do\s+not|can'?t|cannot|won'?t|except|other\s+than)\s+(?:for\s+)?(?:today|tomorrow|tmrw|tmr|kal|aaj)\b/i.test(norm) ||
+    /\b(?:today|tomorrow|tmrw|tmr|kal|aaj)\s+(?:nahi|nahin|nai|mat|not)\b/i.test(norm) ||
+    /(?:नहीं|मत)\s*(?:कल|आज)|(?:कल|आज)\s*(?:नहीं|मत)/u.test(norm)
+  );
 }
 
 export function normalizeDateAnswer(rawText: string): string {
@@ -383,10 +429,30 @@ export function normalizeDateAnswer(rawText: string): string {
     .trim();
   const lower = stripped.toLowerCase();
 
-  if (/^(?:tomorrow|tmrw|tmr|kal|कल)(?:\s+(?:please|ko|hi|subah|shaam|evening|morning|को|ही))?$/iu.test(lower)) {
+  if (hasNegatedRelativeDate(stripped)) {
+    return stripped || trimmed;
+  }
+
+  // Do not coerce "day after tomorrow" or explicit calendar dates / weekdays
+  const hasExplicitCalendarDate =
+    /\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i.test(lower) ||
+    /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar)\b/i.test(lower);
+
+  if (hasExplicitCalendarDate || /\bday\s+after\s+tomorrow\b/i.test(lower)) {
+    return stripped || trimmed;
+  }
+
+  const hasTomorrowToken =
+    /\b(?:tomorrow|tmrw|tmr|kal)\b/i.test(lower) ||
+    /(?:^|[\s,.;:!?()'"`\-])कल(?=$|[\s,.;:!?()'"`\-।])/u.test(stripped);
+  const hasTodayToken =
+    /\b(?:today|aaj)\b/i.test(lower) ||
+    /(?:^|[\s,.;:!?()'"`\-])आज(?=$|[\s,.;:!?()'"`\-।])/u.test(stripped);
+
+  if (hasTomorrowToken && !hasTodayToken) {
     return 'Tomorrow';
   }
-  if (/^(?:today|aaj|आज)(?:\s+(?:please|ko|hi|subah|shaam|evening|morning|को|ही))?$/iu.test(lower)) {
+  if (hasTodayToken && !hasTomorrowToken) {
     return 'Today';
   }
 
@@ -504,16 +570,24 @@ function prefillFieldsFromMessage(
       const matched = matchSelectOption(text, field.options);
       if (matched) next[field.key] = matched;
     } else if (field.type === 'date') {
-      const dateMatch = text.match(
-        /(?:\b(today|tomorrow|kal|aaj|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b|(?:^|[\s,.;:!?()'"`\-])(कल|आज)(?=$|[\s,.;:!?()'"`\-।]))/iu
-      );
-      if (dateMatch) {
-        const raw = (dateMatch[1] || dateMatch[2] || '').trim();
-        const lower = raw.toLowerCase();
-        if (lower === 'kal' || raw === 'कल' || lower === 'tomorrow') next[field.key] = 'Tomorrow';
-        else if (lower === 'aaj' || raw === 'आज' || lower === 'today') next[field.key] = 'Today';
-        else if (/^\d/.test(raw)) next[field.key] = raw;
-        else if (raw) next[field.key] = raw.charAt(0).toUpperCase() + raw.slice(1);
+      const normalizedRel = normalizeDateAnswer(text);
+      if (normalizedRel === 'Tomorrow' || normalizedRel === 'Today') {
+        next[field.key] = normalizedRel;
+      } else {
+        const allowRelative = !hasNegatedRelativeDate(text) && !/\bday\s+after\s+tomorrow\b/i.test(text);
+        const dateMatch = text.match(
+          allowRelative
+            ? /(?:\b(today|tomorrow|kal|aaj|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b|(?:^|[\s,.;:!?()'"`\-])(कल|आज)(?=$|[\s,.;:!?()'"`\-।]))/iu
+            : /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/iu
+        );
+        if (dateMatch) {
+          const raw = (dateMatch[1] || dateMatch[2] || '').trim();
+          const lower = raw.toLowerCase();
+          if (lower === 'kal' || raw === 'कल' || lower === 'tomorrow') next[field.key] = 'Tomorrow';
+          else if (lower === 'aaj' || raw === 'आज' || lower === 'today') next[field.key] = 'Today';
+          else if (/^\d/.test(raw)) next[field.key] = raw;
+          else if (raw) next[field.key] = raw.charAt(0).toUpperCase() + raw.slice(1);
+        }
       }
     } else if (field.type === 'time') {
       const timeMatch = text.match(
@@ -570,6 +644,55 @@ const GENERIC_WORKFLOW_FAQ_WORDS = new Set([
   'appointment', 'booking', 'book', 'service', 'services', 'cleaning', 'checkup',
 ]);
 
+const PRICING_INQUIRY_KEYWORDS = [
+  'fee', 'fees', 'price', 'prices', 'pricing', 'cost', 'costs', 'charge', 'charges',
+  'rate', 'rates', 'tariff', 'amount', 'expense', 'estimate', 'rupees',
+  'kitna', 'kitne', 'kitni', 'paisa', 'paise', 'kharcha', 'daam', 'dam',
+  'फीस', 'शुल्क', 'कीमत', 'दाम', 'खर्च', 'खर्चा', 'चार्ज', 'चार्जेस',
+  'कितना', 'कितने', 'कितनी', 'पैसे', 'रुपये',
+];
+
+const FAQ_CONCEPT_ALIASES: Array<{ faqTokens: string[]; queryAliases: string[] }> = [
+  {
+    faqTokens: ['fee', 'fees', 'price', 'cost', 'charge', 'charges', 'rupees'],
+    queryAliases: [
+      'fee', 'fees', 'price', 'cost', 'charge', 'charges', 'rate', 'rates',
+      'kitna', 'kitne', 'kitni', 'paisa', 'paise', 'kharcha', 'daam',
+      'शुल्क', 'फीस', 'कीमत', 'दाम', 'खर्च', 'खर्चा', 'चार्ज', 'चार्जेस',
+      'कितना', 'कितने', 'कितनी', 'पैसे', 'रुपये', 'डॉक्टर फीस',
+    ],
+  },
+  {
+    faqTokens: ['consultation', 'doctor'],
+    queryAliases: [
+      'consultation', 'consult', 'checkup', 'check-up',
+      'परामर्श', 'कंसल्टेशन', 'कंसल्ट', 'डॉक्टर', 'जांच', 'जाँच',
+    ],
+  },
+  {
+    faqTokens: ['walk-in', 'walkin'],
+    queryAliases: ['walk-in', 'walkin', 'direct', 'वॉक-इन', 'वॉक इन', 'सीधे', 'बिना अपॉइंटमेंट'],
+  },
+  {
+    faqTokens: ['payment', 'upi', 'pay', 'cash', 'card'],
+    queryAliases: ['payment', 'pay', 'upi', 'cash', 'card', 'पेमेंट', 'भुगतान', 'यूपीआई', 'नकद', 'कार्ड'],
+  },
+  {
+    faqTokens: ['parking'],
+    queryAliases: ['parking', 'पार्किंग', 'गाड़ी', 'बाइक', 'स्कूटर'],
+  },
+];
+
+function isPricingInquiry(normText: string): boolean {
+  return PRICING_INQUIRY_KEYWORDS.some((k) => containsKeyword(normText, k));
+}
+
+function hasConfiguredPrice(price?: string): boolean {
+  const p = normalizeText(price || '');
+  if (!p) return false;
+  return !['n/a', 'na', 'none', 'tbd', 'not set', 'not available', 'not configured', '-', '--'].includes(p);
+}
+
 function answerBusinessQuestion(
   text: string,
   business: BusinessConfig,
@@ -617,31 +740,46 @@ function answerBusinessQuestion(
     };
   }
 
-  // 2. FAQ matching
+  // 2. Compute best FAQ match (with multilingual concept aliases so saved English-keyword FAQs also match Hindi/Hinglish)
   let bestFaq = null as BusinessConfig['faqs'][number] | null;
   let bestFaqScore = 0;
 
   for (const faq of business.faqs) {
     let score = 0;
     let hasSpecificKeyword = false;
-    for (const kw of faq.keywords) {
-      const nkw = normalizeText(kw);
-      if (nkw && norm.includes(nkw)) {
+    const faqKeywordSet = new Set(faq.keywords.map((k) => normalizeText(k)).filter(Boolean));
+    const qWords = normalizeText(faq.question).split(/[\s?.,!]+/).filter((w) => w.length >= 4);
+    const faqConceptTokens = new Set([...faqKeywordSet, ...qWords]);
+
+    for (const nkw of faqKeywordSet) {
+      if (containsKeyword(norm, nkw)) {
         score += 3;
         if (!GENERIC_WORKFLOW_FAQ_WORDS.has(nkw)) {
           hasSpecificKeyword = true;
         }
       }
     }
-    const qWords = normalizeText(faq.question).split(/\s+/).filter((w) => w.length >= 4);
     for (const qw of qWords) {
-      if (norm.includes(qw)) {
+      if (containsKeyword(norm, qw)) {
         score += 1;
         if (!GENERIC_WORKFLOW_FAQ_WORDS.has(qw)) {
           hasSpecificKeyword = true;
         }
       }
     }
+    const pricingQueryForFaq = isPricingInquiry(norm);
+    for (const group of FAQ_CONCEPT_ALIASES) {
+      const faqHasConcept = group.faqTokens.some((tok) => faqConceptTokens.has(tok));
+      if (!faqHasConcept) continue;
+      if (group.faqTokens.includes('consultation') && !pricingQueryForFaq) {
+        continue;
+      }
+      if (group.queryAliases.some((alias) => containsKeyword(norm, alias))) {
+        score += 3;
+        hasSpecificKeyword = true;
+      }
+    }
+
     if (strictQuestionOnly && !hasSpecificKeyword) {
       continue;
     }
@@ -651,44 +789,14 @@ function answerBusinessQuestion(
     }
   }
 
-  if (bestFaq && bestFaqScore >= 2) {
-    if (lang === 'hi') {
-      const localized = bestFaq.answerHi?.trim();
-      if (localized) {
-        return {
-          matched: true,
-          intent: 'faq',
-          reply: `${localized}\n\nयदि आप चाहें, तो मैं इसके लिए अनुरोध भी दर्ज कर सकती हूँ।`,
-        };
-      }
-      return { matched: true, intent: 'faq', reply: bestFaq.answer };
-    }
-    if (lang === 'hinglish') {
-      const localized = bestFaq.answerHinglish?.trim();
-      if (localized) {
-        return {
-          matched: true,
-          intent: 'faq',
-          reply: `${localized}\n\nAgar aap chahein toh main aapki request ya appointment bhi book kar sakti hoon.`,
-        };
-      }
-      return { matched: true, intent: 'faq', reply: bestFaq.answer };
-    }
-    return { matched: true, intent: 'faq', reply: bestFaq.answer };
-  }
-
-  // 3. Services inquiry check
-  const serviceIntentWords = [
-    'service', 'services', 'treatment', 'offer', 'menu', 'list', 'kya karte',
-    'kya hota', 'suvidha', 'सेवा', 'क्या करते',
-  ];
+  // 3. Compute best configured service match (using word-boundary matching for ASCII keywords)
   let matchedService = null as BusinessConfig['services'][number] | null;
   let bestServiceScore = 0;
   for (const srv of business.services) {
     let score = 0;
     if (norm.includes(normalizeText(srv.name))) score += 4;
     for (const kw of srv.keywords) {
-      if (kw && norm.includes(normalizeText(kw))) score += 2;
+      if (kw && containsKeyword(norm, kw)) score += 2;
     }
     if (score > bestServiceScore) {
       bestServiceScore = score;
@@ -696,13 +804,64 @@ function answerBusinessQuestion(
     }
   }
 
-  if (matchedService && bestServiceScore >= 2) {
-    const info = `${matchedService.name} (${matchedService.duration} · ${matchedService.price}): ${matchedService.description}`;
+  const formatFaqResult = (faq: BusinessConfig['faqs'][number]) => {
+    if (lang === 'hi') {
+      const localized = faq.answerHi?.trim();
+      if (localized) {
+        return {
+          matched: true,
+          intent: 'faq',
+          reply: `${localized}\n\nयदि आप चाहें, तो मैं इसके लिए अनुरोध भी दर्ज कर सकती हूँ।`,
+        };
+      }
+      return { matched: true, intent: 'faq', reply: faq.answer };
+    }
+    if (lang === 'hinglish') {
+      const localized = faq.answerHinglish?.trim();
+      if (localized) {
+        return {
+          matched: true,
+          intent: 'faq',
+          reply: `${localized}\n\nAgar aap chahein toh main aapki request ya appointment bhi book kar sakti hoon.`,
+        };
+      }
+      return { matched: true, intent: 'faq', reply: faq.answer };
+    }
+    return { matched: true, intent: 'faq', reply: faq.answer };
+  };
+
+  const formatServiceResult = (srv: BusinessConfig['services'][number], pricingContext: boolean) => {
+    if (pricingContext && !hasConfiguredPrice(srv.price)) {
+      if (lang === 'hi') {
+        return {
+          matched: true,
+          intent: 'service_price_unavailable',
+          serviceName: srv.name,
+          reply: `${srv.name} का शुल्क अभी उपलब्ध नहीं है। सटीक जानकारी के लिए कृपया हमारे स्टाफ से बात करें या "Request Human Assistance" चुनें।`,
+        };
+      }
+      if (lang === 'hinglish') {
+        return {
+          matched: true,
+          intent: 'service_price_unavailable',
+          serviceName: srv.name,
+          reply: `${srv.name} ka price abhi listed nahi hai. Exact charges ke liye aap hamari team se baat kar sakte hain ya "Request Human Assistance" use kar sakte hain.`,
+        };
+      }
+      return {
+        matched: true,
+        intent: 'service_price_unavailable',
+        serviceName: srv.name,
+        reply: `The price for ${srv.name} is not currently listed. Please ask to speak with a team member or use "Request Human Assistance" for exact pricing.`,
+      };
+    }
+
+    const info = `${srv.name} (${srv.duration} · ${srv.price}): ${srv.description}`;
     if (lang === 'hi') {
       return {
         matched: true,
         intent: 'service_detail',
-        serviceName: matchedService.name,
+        serviceName: srv.name,
         reply: `${info}\n\nक्या आप इस सेवा के लिए अनुरोध दर्ज करना चाहेंगे?`,
       };
     }
@@ -710,17 +869,54 @@ function answerBusinessQuestion(
       return {
         matched: true,
         intent: 'service_detail',
-        serviceName: matchedService.name,
+        serviceName: srv.name,
         reply: `${info}\n\nKya aap is service ke liye appointment ya request book karna chahenge?`,
       };
     }
     return {
       matched: true,
       intent: 'service_detail',
-      serviceName: matchedService.name,
+      serviceName: srv.name,
       reply: `${info}\n\nWould you like to submit a request for this service?`,
     };
+  };
+
+  // 4. For pricing inquiries, prioritize a specifically identified service over the generic fee FAQ,
+  // while keeping general consultation-fee questions mapped to the consultation-fee FAQ.
+  const pricingQuery = isPricingInquiry(norm);
+  if (pricingQuery && matchedService && bestServiceScore >= 2) {
+    const matchedFullServiceName = norm.includes(normalizeText(matchedService.name));
+    const isConsultationFaqTopic =
+      Boolean(bestFaq) &&
+      bestFaqScore >= 2 &&
+      !matchedFullServiceName &&
+      bestServiceScore <= 2 &&
+      /\bconsultation\b/i.test(normalizeText(bestFaq!.question)) &&
+      (containsKeyword(norm, 'consultation') ||
+        norm.includes('कंसल्टेशन') ||
+        norm.includes('परामर्श') ||
+        norm.includes('डॉक्टर फीस'));
+
+    if (isConsultationFaqTopic && bestFaq) {
+      return formatFaqResult(bestFaq);
+    }
+    return formatServiceResult(matchedService, true);
   }
+
+  // 5. Standard FAQ match
+  if (bestFaq && bestFaqScore >= 2) {
+    return formatFaqResult(bestFaq);
+  }
+
+  // 6. Standard service detail / list check
+  if (matchedService && bestServiceScore >= 2) {
+    return formatServiceResult(matchedService, pricingQuery);
+  }
+
+  const serviceIntentWords = [
+    'service', 'services', 'treatment', 'offer', 'menu', 'list', 'kya karte',
+    'kya hota', 'suvidha', 'सेवा', 'क्या करते',
+  ];
 
   if (serviceIntentWords.some((k) => norm.includes(k))) {
     const listText = business.services
@@ -1232,6 +1428,16 @@ export function processCustomerMessage(
       let skippedPendingField = false;
 
       if (pendingField) {
+        if (pendingField.required && isExplicitSkip(text)) {
+          const requiredMsg =
+            workingSession.language === 'hi'
+              ? `अनुरोध दर्ज करने के लिए यह जानकारी आवश्यक है। ${getFieldPrompt(pendingField, 'hi')}`
+              : workingSession.language === 'hinglish'
+                ? `Request submit karne ke liye yeh detail zaroori hai. ${getFieldPrompt(pendingField, 'hinglish')}`
+                : `This detail is required to submit your request. ${getFieldPrompt(pendingField, 'en')}`;
+          return replyWith(requiredMsg, 'collecting_fields');
+        }
+
         if (pendingField.type === 'select' && pendingField.options.length > 0) {
           const hasNoOption = pendingField.options.some((o) => normalizeText(o) === 'no');
 

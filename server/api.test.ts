@@ -435,3 +435,78 @@ test('Conversation /fields edit syncs to awaiting_confirmation, request submits,
   const bizCheck = saveBusinessConfig(createSampleBusinessConfig());
   assert.equal(bizCheck.id, 'biz_arogya_dental');
 });
+
+test('Non-destructive DB migration adds Hindi fee keywords and missing localized answers without overwriting custom edits', async () => {
+  const db = getDb();
+  const legacySample = createSampleBusinessConfig();
+
+  // Simulate an older saved SQLite Arogya business missing answerHi/answerHinglish and Devanagari keywords on faq_fee,
+  // while preserving a custom owner-edited answerHi on faq_parking and a custom FAQ.
+  legacySample.faqs = [
+    {
+      id: 'faq_fee',
+      question: 'What is the consultation fee?',
+      answer: 'A general dental consultation is Rs. 400.',
+      keywords: ['fee', 'fees', 'price', 'cost', 'charge', 'charges', 'kitna', 'paisa', 'kharcha', 'rupees'],
+    },
+    {
+      id: 'faq_parking',
+      question: 'Is parking available near the clinic?',
+      answer: 'Yes, parking is available.',
+      answerHi: 'कस्टम पार्किंग उत्तर सुरक्षित रहना चाहिए।',
+      keywords: ['parking'],
+    },
+    {
+      id: 'faq_custom_owner',
+      question: 'Do you have wheelchair access?',
+      answer: 'Yes, ground floor entrance.',
+      keywords: ['wheelchair'],
+    },
+  ];
+
+  db.prepare('UPDATE businesses SET config_json = ? WHERE id = ?').run(
+    JSON.stringify(legacySample),
+    'biz_arogya_dental'
+  );
+
+  // Reopen DB so migration runs
+  closeDb();
+  getDb();
+
+  const bizRes = await apiJson<{ business: BusinessConfig }>('/api/business');
+  assert.equal(bizRes.status, 200);
+  const feeFaq = bizRes.data.business.faqs.find((f) => f.id === 'faq_fee');
+  const parkingFaq = bizRes.data.business.faqs.find((f) => f.id === 'faq_parking');
+  const customFaq = bizRes.data.business.faqs.find((f) => f.id === 'faq_custom_owner');
+
+  assert(feeFaq);
+  assert.match(feeFaq.answerHi || '', /400 रुपये/);
+  assert.match(feeFaq.answerHinglish || '', /Rs\. 400/);
+  assert.ok(feeFaq.keywords.includes('परामर्श'));
+  assert.ok(feeFaq.keywords.includes('शुल्क'));
+  assert.ok(feeFaq.keywords.includes('fee'));
+
+  // Custom owner edits and custom FAQs remain completely untouched
+  assert.equal(parkingFaq?.answerHi, 'कस्टम पार्किंग उत्तर सुरक्षित रहना चाहिए।');
+  assert.equal(customFaq?.question, 'Do you have wheelchair access?');
+
+  // End-to-end API query for the exact live-voice Hindi input
+  const convRes = await apiJson<{ session: ConversationSession }>('/api/desk/conversations', {
+    method: 'POST',
+    body: JSON.stringify({ language: 'en' }),
+  });
+  assert.equal(convRes.status, 201);
+
+  const msgRes = await apiJson<{ session: ConversationSession }>(
+    `/api/desk/conversations/${convRes.data.session.id}/message`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ message: 'और मुझे परामर्श शुल्क कितना है?' }),
+    }
+  );
+  assert.equal(msgRes.status, 200);
+  const lastMsg = msgRes.data.session.messages[msgRes.data.session.messages.length - 1];
+  assert.equal(msgRes.data.session.language, 'hi');
+  assert.equal(lastMsg?.metadata?.intent, 'faq');
+  assert.match(lastMsg?.content || '', /सामान्य डेंटल कंसल्टेशन शुल्क 400 रुपये है/);
+});
