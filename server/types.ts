@@ -22,6 +22,8 @@ export interface FaqItem {
   id: string;
   question: string;
   answer: string;
+  answerHi?: string;
+  answerHinglish?: string;
   keywords: string[];
 }
 
@@ -91,6 +93,7 @@ export interface ChatMessage {
     intent?: string;
     requestId?: string;
     escalationReason?: string;
+    serviceName?: string;
   };
 }
 

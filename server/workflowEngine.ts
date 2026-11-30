@@ -22,6 +22,7 @@ const HINGLISH_MARKERS = new Set([
   'paisa', 'paise', 'kharcha', 'samay', 'baje', 'rehne', 'chhodo', 'dikhaana',
   'daant', 'dard', 'sujan', 'khoon', 'milna', 'aana', 'kaunsa', 'kaunsi',
   'kaise', 'kyun', 'kripya', 'namaste', 'shukriya', 'dhanyawad', 'sirf',
+  'gaya', 'gayi', 'hua', 'hui', 'abhi', 'raha', 'rahi',
 ]);
 
 const CONFIRM_WORDS = [
@@ -207,7 +208,11 @@ function matchesAnyPhrase(text: string, phrases: string[]): string | null {
 }
 
 function isAffirmative(text: string): boolean {
-  const norm = normalizeText(text);
+  const norm = normalizeText(text).replace(/[,\s.!?।'"`]+/g, ' ').trim();
+  if (!norm) return false;
+  if (/\b(?:no|not|nahi|nahin|nai|mat)\b/i.test(norm) || /(?:नहीं|मत)/.test(norm)) {
+    return false;
+  }
   return CONFIRM_WORDS.some((w) => {
     const nw = normalizeText(w);
     return norm === nw || norm.startsWith(`${nw} `) || norm.endsWith(` ${nw}`) || norm.includes(` ${nw} `);
@@ -369,6 +374,25 @@ export function normalizePatientName(rawText: string): string {
   return cleaned;
 }
 
+export function normalizeDateAnswer(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+
+  const stripped = trimmed
+    .replace(/^[,\s.!?।'"`]+|[,\s.!?।'"`]+$/gu, '')
+    .trim();
+  const lower = stripped.toLowerCase();
+
+  if (/^(?:tomorrow|tmrw|tmr|kal|कल)(?:\s+(?:please|ko|hi|subah|shaam|evening|morning|को|ही))?$/iu.test(lower)) {
+    return 'Tomorrow';
+  }
+  if (/^(?:today|aaj|आज)(?:\s+(?:please|ko|hi|subah|shaam|evening|morning|को|ही))?$/iu.test(lower)) {
+    return 'Today';
+  }
+
+  return stripped || trimmed;
+}
+
 function matchSelectOption(text: string, options: string[]): string | null {
   const norm = normalizeText(text).replace(/^[,\s.।!]+|[,\s.।!]+$/g, '');
   if (!norm || options.length === 0) return null;
@@ -392,37 +416,48 @@ function matchSelectOption(text: string, options: string[]): string | null {
     }
   }
 
-  // Exact or substring match
+  // Exact match or full-option mention; only match shorter input against option if it is a whole non-numeric word >= 4 chars
   for (const opt of options) {
     const nOpt = normalizeText(opt);
-    if (norm === nOpt || nOpt.includes(norm) || norm.includes(nOpt)) {
+    if (
+      norm === nOpt ||
+      norm.includes(nOpt) ||
+      (norm.length >= 4 && !/^\d+$/.test(norm) && containsKeyword(nOpt, norm))
+    ) {
       return opt;
     }
   }
 
   // Token overlap (handles "cleaning" -> "Teeth Cleaning & Polishing", "morning" -> "Morning (9:30 AM - 1:00 PM)")
-  const words = norm.split(/\s+/).filter((w) => w.length >= 2);
+  const words = norm.split(/[\s,.;:!'"()\-/]+/).filter((w) => w.length >= 2);
   let bestOpt: string | null = null;
   let bestScore = 0;
 
-  // Hindi/Hinglish time/service aliases (avoid ambiguous 'ji'/'पहली' collision with 'No')
+  // Hindi/Hinglish time/service aliases (avoid ambiguous 'am'/'pm'/'ji'/'पहली' false positives)
   const aliasMap: Record<string, string[]> = {
-    morning: ['subah', 'सुबह', 'am', 'savere'],
+    morning: ['subah', 'सुबह', 'savere', 'सवेरे'],
     afternoon: ['dopahar', 'दोपहर', 'lunch'],
-    evening: ['shaam', 'शाम', 'pm', 'night'],
+    evening: ['shaam', 'शाम', 'raat', 'रात', 'night'],
     yes: ['haan', 'han', 'हाँ'],
     no: ['nahi', 'nahin', 'nai', 'नहीं'],
     cleaning: ['safai', 'clean', 'scaling', 'polish'],
     consultation: ['checkup', 'check-up', 'doctor', 'dikhaana'],
     root: ['rct', 'cavity', 'keeda'],
-    xray: ['x-ray', 'rvg', 'scan'],
+    rvg: ['xray', 'x-ray', 'scan'],
   };
 
   for (const opt of options) {
-    const optTokens = normalizeText(opt).split(/[^a-z0-9]+/).filter(Boolean);
+    // Ignore numeric tokens (e.g. "9", "30", "1", "00") and "am"/"pm" from fuzzy overlap
+    // so phone numbers like "9876543210" or phrases like "I am Rohan" never match time slots.
+    const optTokens = normalizeText(opt)
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3 && !/^\d+$/.test(t) && t !== 'am' && t !== 'pm');
     let score = 0;
     for (const w of words) {
-      if (w.length >= 3 && optTokens.some((ot) => ot.includes(w) || w.includes(ot))) {
+      const matchedOptToken = optTokens.some(
+        (ot) => w === ot || (w.length >= 4 && ot.length >= 4 && (ot.startsWith(w) || w.startsWith(ot)))
+      );
+      if (matchedOptToken) {
         score += 2;
       }
       for (const [canon, aliases] of Object.entries(aliasMap)) {
@@ -447,7 +482,6 @@ function prefillFieldsFromMessage(
   options?: { excludeBooleanSelectExceptKey?: string | null }
 ): Record<string, string> {
   const next = { ...collected };
-  const norm = normalizeText(text);
 
   for (const field of requestType.fields) {
     if (next[field.key]) continue;
@@ -470,14 +504,16 @@ function prefillFieldsFromMessage(
       const matched = matchSelectOption(text, field.options);
       if (matched) next[field.key] = matched;
     } else if (field.type === 'date') {
-      const dateMatch = norm.match(
-        /(?:\b(today|tomorrow|kal|aaj|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b|कल|आज)/i
+      const dateMatch = text.match(
+        /(?:\b(today|tomorrow|kal|aaj|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b|(?:^|[\s,.;:!?()'"`\-])(कल|आज)(?=$|[\s,.;:!?()'"`\-।]))/iu
       );
       if (dateMatch) {
-        const raw = dateMatch[1] || dateMatch[0];
-        if (raw === 'kal' || raw === 'कल') next[field.key] = 'Tomorrow';
-        else if (raw === 'aaj' || raw === 'आज') next[field.key] = 'Today';
-        else next[field.key] = raw.charAt(0).toUpperCase() + raw.slice(1);
+        const raw = (dateMatch[1] || dateMatch[2] || '').trim();
+        const lower = raw.toLowerCase();
+        if (lower === 'kal' || raw === 'कल' || lower === 'tomorrow') next[field.key] = 'Tomorrow';
+        else if (lower === 'aaj' || raw === 'आज' || lower === 'today') next[field.key] = 'Today';
+        else if (/^\d/.test(raw)) next[field.key] = raw;
+        else if (raw) next[field.key] = raw.charAt(0).toUpperCase() + raw.slice(1);
       }
     } else if (field.type === 'time') {
       const timeMatch = text.match(
@@ -539,7 +575,7 @@ function answerBusinessQuestion(
   business: BusinessConfig,
   lang: SupportedLanguage,
   options?: { strictQuestionOnly?: boolean }
-): { matched: boolean; reply: string; intent?: string } {
+): { matched: boolean; reply: string; intent?: string; serviceName?: string } {
   const norm = normalizeText(text);
   const strictQuestionOnly = Boolean(options?.strictQuestionOnly);
 
@@ -617,18 +653,26 @@ function answerBusinessQuestion(
 
   if (bestFaq && bestFaqScore >= 2) {
     if (lang === 'hi') {
-      return {
-        matched: true,
-        intent: 'faq',
-        reply: `${bestFaq.answer}\n\nयदि आप चाहें, तो मैं इसके लिए अनुरोध भी दर्ज कर सकती हूँ।`,
-      };
+      const localized = bestFaq.answerHi?.trim();
+      if (localized) {
+        return {
+          matched: true,
+          intent: 'faq',
+          reply: `${localized}\n\nयदि आप चाहें, तो मैं इसके लिए अनुरोध भी दर्ज कर सकती हूँ।`,
+        };
+      }
+      return { matched: true, intent: 'faq', reply: bestFaq.answer };
     }
     if (lang === 'hinglish') {
-      return {
-        matched: true,
-        intent: 'faq',
-        reply: `${bestFaq.answer}\n\nAgar aap chahein toh main aapki request ya appointment bhi book kar sakti hoon.`,
-      };
+      const localized = bestFaq.answerHinglish?.trim();
+      if (localized) {
+        return {
+          matched: true,
+          intent: 'faq',
+          reply: `${localized}\n\nAgar aap chahein toh main aapki request ya appointment bhi book kar sakti hoon.`,
+        };
+      }
+      return { matched: true, intent: 'faq', reply: bestFaq.answer };
     }
     return { matched: true, intent: 'faq', reply: bestFaq.answer };
   }
@@ -658,6 +702,7 @@ function answerBusinessQuestion(
       return {
         matched: true,
         intent: 'service_detail',
+        serviceName: matchedService.name,
         reply: `${info}\n\nक्या आप इस सेवा के लिए अनुरोध दर्ज करना चाहेंगे?`,
       };
     }
@@ -665,12 +710,14 @@ function answerBusinessQuestion(
       return {
         matched: true,
         intent: 'service_detail',
+        serviceName: matchedService.name,
         reply: `${info}\n\nKya aap is service ke liye appointment ya request book karna chahenge?`,
       };
     }
     return {
       matched: true,
       intent: 'service_detail',
+      serviceName: matchedService.name,
       reply: `${info}\n\nWould you like to submit a request for this service?`,
     };
   }
@@ -764,6 +811,39 @@ function matchRequestType(text: string, business: BusinessConfig): RequestTypeCo
   }
 
   return bestScore >= 2 ? best : null;
+}
+
+function isSubmittedRequestStatusQuery(text: string): boolean {
+  const norm = normalizeText(text);
+  if (!norm) return false;
+
+  // Do not hijack general walk-in / clinic policy questions unless they clearly ask about "my" / "mera" request
+  const hasFirstPerson =
+    /\b(?:my|mera|meri|mere|hamara|humara|humari)\b/i.test(norm) ||
+    /(?:मेरा|मेरी|मेरे|हमारा|हमारी)/.test(norm);
+
+  if (/\b(?:walk-?in|walkin|walkins)\b/i.test(norm) && !hasFirstPerson) {
+    return false;
+  }
+
+  const hasRequestEntity =
+    /\b(?:appointment|booking|request|slot)\b/i.test(norm) ||
+    /(?:अपॉइंटमेंट|बुकिंग|अनुरोध|रिक्वेस्ट)/.test(norm);
+
+  const hasStatusOrCompletionCue =
+    /\b(?:status|booked|confirmed|approved|submitted|pending|done|complete|completed|ho gaya|ho gayi|hua|hui|mila|mili|fix hua|fix ho gaya)\b/i.test(norm) ||
+    /\b(?:book|confirm|submit|approve)\s+(?:ho\s+gaya|ho\s+gayi|hua|hui|gaya|gayi)\b/i.test(norm) ||
+    /(?:स्टेटस|स्थिति|बुक\s+हो\s+गया|बुक\s+हो\s+गई|बुक\s+हुआ|कन्फर्म\s+हुआ|कन्फर्म\s+हो\s+गया|कन्फर्म\s+हो\s+गई|दर्ज\s+हुआ|सबमिट\s+हुआ|हुआ\s+क्या|हो\s+गया\s+क्या)/.test(norm);
+
+  if (hasStatusOrCompletionCue && (hasRequestEntity || hasFirstPerson)) {
+    return true;
+  }
+
+  if (/\b(?:what\s+is\s+the\s+status|check\s+(?:the\s+)?status|is\s+it\s+(?:booked|confirmed)|has\s+it\s+been\s+(?:booked|confirmed))\b/i.test(norm)) {
+    return true;
+  }
+
+  return false;
 }
 
 export interface EngineProcessResult {
@@ -966,7 +1046,8 @@ export function processCustomerMessage(
     nextState: ConversationSession['state'],
     overrides?: Partial<ConversationSession>,
     createdOrUpdatedRequest: ServiceRequestRecord | null = null,
-    intent?: string
+    intent?: string,
+    extraMetadata?: { serviceName?: string }
   ): EngineProcessResult => {
     const assistantMsg: ChatMessage = {
       id: uid('msg'),
@@ -974,7 +1055,13 @@ export function processCustomerMessage(
       content,
       language: workingSession.language,
       timestamp: new Date().toISOString(),
-      metadata: intent ? { intent, requestId: createdOrUpdatedRequest?.id } : undefined,
+      metadata: intent
+        ? {
+            intent,
+            requestId: createdOrUpdatedRequest?.id,
+            ...(extraMetadata?.serviceName ? { serviceName: extraMetadata.serviceName } : {}),
+          }
+        : undefined,
     };
     return {
       session: {
@@ -1198,6 +1285,15 @@ export function processCustomerMessage(
             return replyWith(invalidPhoneMsg, 'collecting_fields');
           }
           collected[pendingField.key] = phone;
+        } else if (pendingField.type === 'date') {
+          const faqRes = answerSideFaqIfGenuine();
+          if (faqRes) return faqRes;
+
+          const normalizedValue = normalizeDateAnswer(text);
+          if (normalizedValue.length < 2) {
+            return replyWith(getFieldPrompt(pendingField, workingSession.language), 'collecting_fields');
+          }
+          collected[pendingField.key] = normalizedValue;
         } else {
           // Allow genuine FAQ side-question mid-flow without losing progress
           const faqRes = answerSideFaqIfGenuine();
@@ -1270,6 +1366,161 @@ export function processCustomerMessage(
     return replyWith(escalatedAck, 'escalated', undefined, null, 'human_escalation');
   }
 
+  // 3b. If a request is already submitted and customer asks whether it is booked/confirmed/its status
+  if (
+    workingSession.state === 'submitted' &&
+    !options?.explicitRequestTypeId &&
+    !options?.explicitAction &&
+    isSubmittedRequestStatusQuery(text)
+  ) {
+    const linked = options?.existingLinkedRequest;
+    const refId = linked?.id || workingSession.linkedRequestId;
+    const refText = refId ? ` (Ref: ${refId})` : '';
+    const linkedStatus = linked?.status || 'pending';
+
+    let statusReply: string;
+    if (linkedStatus === 'needs_info') {
+      statusReply =
+        workingSession.language === 'hi'
+          ? `आपका अनुरोध${refText} सबमिट हो चुका है, लेकिन आपका अपॉइंटमेंट अभी कन्फर्म या बुक नहीं हुआ है। ${business.name} की टीम को आगे की पुष्टि के लिए कुछ अतिरिक्त जानकारी चाहिए।`
+          : workingSession.language === 'hinglish'
+            ? `Aapka request${refText} submit ho chuka hai, lekin appointment abhi confirm ya book nahi hua hai. ${business.name} ki team ko confirm karne ke liye thodi aur details chahiye.`
+            : `Your request${refText} has been submitted, and is not confirmed or booked yet. ${business.name} needs a bit more information before confirming it.`;
+    } else if (linkedStatus === 'escalated') {
+      statusReply =
+        workingSession.language === 'hi'
+          ? `आपका अनुरोध${refText} सबमिट हो चुका है और मानव समीक्षा के लिए आगे भेजा गया है; अपॉइंटमेंट अभी कन्फर्म या बुक नहीं हुआ है।`
+          : workingSession.language === 'hinglish'
+            ? `Aapka request${refText} submit ho chuka hai aur team callback ke liye mark hai; appointment abhi confirm ya book nahi hua hai.`
+            : `Your request${refText} has been submitted and flagged for staff follow-up; it is not confirmed or booked as an appointment yet.`;
+    } else if (linkedStatus === 'approved') {
+      statusReply =
+        workingSession.language === 'hi'
+          ? `आपका अनुरोध${refText} ${business.name} की टीम द्वारा स्वीकृत (approved) हो चुका है।`
+          : workingSession.language === 'hinglish'
+            ? `Aapka request${refText} ${business.name} ki team ne approve kar diya hai.`
+            : `Your request${refText} has been reviewed and approved by ${business.name}.`;
+    } else if (linkedStatus === 'rejected') {
+      statusReply =
+        workingSession.language === 'hi'
+          ? `आपका सबमिट किया गया अनुरोध${refText} स्वीकार नहीं किया जा सका। यदि आप नया अनुरोध दर्ज करना चाहते हैं, तो कृपया बताएं।`
+          : workingSession.language === 'hinglish'
+            ? `Aapka submitted request${refText} confirm nahi ho paaya. Agar aap naya slot try karna chahein toh batayein.`
+            : `Your submitted request${refText} could not be approved by the clinic. Let me know if you would like to submit a new request.`;
+    } else {
+      statusReply =
+        workingSession.language === 'hi'
+          ? `आपका अनुरोध${refText} सफलतापूर्वक सबमिट हो चुका है, लेकिन आपका अपॉइंटमेंट अभी कन्फर्म या बुक नहीं हुआ है। ${business.name} की टीम इसे जांचकर शीघ्र ही पुष्टि करेगी।`
+          : workingSession.language === 'hinglish'
+            ? `Aapka request${refText} submit ho chuka hai, lekin appointment abhi confirm ya book nahi hua hai. ${business.name} ki team ise review karke jald hi confirm karegi.`
+            : `Your request${refText} has been submitted, but your appointment is not confirmed or booked yet. The ${business.name} team still needs to review and confirm it.`;
+    }
+
+    return replyWith(statusReply, 'submitted', undefined, null, 'request_status');
+  }
+
+  // 3c. Handle unambiguous affirmative responses immediately following a service_detail offer
+  const prevAssistantMsg = session.messages[session.messages.length - 1];
+  if (
+    (workingSession.state === 'idle' || workingSession.state === 'submitted') &&
+    !options?.explicitRequestTypeId &&
+    !options?.explicitAction &&
+    prevAssistantMsg?.role === 'assistant' &&
+    prevAssistantMsg.metadata?.intent === 'service_detail' &&
+    isAffirmative(text) &&
+    !looksLikeQuestionOrInfoInquiry(text)
+  ) {
+    const offeredServiceName = prevAssistantMsg.metadata.serviceName;
+
+    let offerReqType: RequestTypeConfig | null = null;
+    let matchedServiceFieldKey: string | null = null;
+    let matchedServiceFieldValue: string | null = null;
+
+    if (offeredServiceName) {
+      for (const rt of business.requestTypes) {
+        const optionField = rt.fields.find(
+          (f) => f.type === 'select' && f.options.length > 0 && matchSelectOption(offeredServiceName, f.options)
+        );
+        if (optionField) {
+          offerReqType = rt;
+          matchedServiceFieldKey = optionField.key;
+          matchedServiceFieldValue = matchSelectOption(offeredServiceName, optionField.options);
+          break;
+        }
+      }
+      if (!offerReqType) {
+        for (const rt of business.requestTypes) {
+          const namedServiceField = rt.fields.find(
+            (f) => /(?:^|_)service(?:_name)?$/i.test(f.key) || /\bservice\b/i.test(f.label)
+          );
+          if (namedServiceField) {
+            offerReqType = rt;
+            matchedServiceFieldKey = namedServiceField.key;
+            matchedServiceFieldValue =
+              namedServiceField.type === 'select' && namedServiceField.options.length > 0
+                ? matchSelectOption(offeredServiceName, namedServiceField.options) || offeredServiceName
+                : offeredServiceName;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!offerReqType) {
+      offerReqType = business.requestTypes[0] || null;
+    }
+
+    if (offerReqType) {
+      const initialCollected: Record<string, string> = {};
+      if (matchedServiceFieldKey && matchedServiceFieldValue) {
+        initialCollected[matchedServiceFieldKey] = matchedServiceFieldValue;
+      }
+      const collected = prefillFieldsFromMessage(text, offerReqType, initialCollected, {
+        excludeBooleanSelectExceptKey: null,
+      });
+      const askedOptional: string[] = [];
+      const nextField = findNextPendingField(offerReqType, collected, askedOptional);
+
+      if (nextField) {
+        if (!nextField.required) askedOptional.push(nextField.key);
+        const intro =
+          workingSession.language === 'hi'
+            ? `ज़रूर, मैं आपका "${offerReqType.name}" अनुरोध दर्ज करने में मदद करूँगी।`
+            : workingSession.language === 'hinglish'
+              ? `Bilkul, main aapka "${offerReqType.name}" request start kar rahi hoon.`
+              : `I would be glad to help with your ${offerReqType.name}.`;
+
+        return replyWith(
+          `${intro} ${getFieldPrompt(nextField, workingSession.language)}`,
+          'collecting_fields',
+          {
+            activeRequestTypeId: offerReqType.id,
+            collectedData: collected,
+            pendingFieldKey: nextField.key,
+            askedOptionalKeys: askedOptional,
+            linkedRequestId: null,
+          },
+          null,
+          'start_request'
+        );
+      }
+
+      return replyWith(
+        buildConfirmationText(offerReqType, collected, workingSession.language),
+        'awaiting_confirmation',
+        {
+          activeRequestTypeId: offerReqType.id,
+          collectedData: collected,
+          pendingFieldKey: null,
+          askedOptionalKeys: askedOptional,
+          linkedRequestId: null,
+        },
+        null,
+        'confirm_request'
+      );
+    }
+  }
+
   // 4. Idle / Submitted state: Check explicit request type or intent match
   let matchedReqType: RequestTypeConfig | null = null;
   if (options?.explicitRequestTypeId) {
@@ -1330,7 +1581,14 @@ export function processCustomerMessage(
   // 5. Check FAQ / Business Info / Hours / Services
   const faqAnswer = answerBusinessQuestion(text, business, workingSession.language);
   if (faqAnswer.matched) {
-    return replyWith(faqAnswer.reply, preservedTerminalState, undefined, null, faqAnswer.intent);
+    return replyWith(
+      faqAnswer.reply,
+      preservedTerminalState,
+      undefined,
+      null,
+      faqAnswer.intent,
+      faqAnswer.serviceName ? { serviceName: faqAnswer.serviceName } : undefined
+    );
   }
 
   // 6. Greeting / General fallback

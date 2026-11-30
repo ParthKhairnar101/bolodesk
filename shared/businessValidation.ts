@@ -333,6 +333,12 @@ export function validateBusinessConfig(
       id: isNonEmptyString(faq.id) ? faq.id.trim() : `faq_${idx + 1}`,
       question: faq.question.trim(),
       answer: faq.answer.trim(),
+      ...(typeof faq.answerHi === 'string' && faq.answerHi.trim()
+        ? { answerHi: faq.answerHi.trim() }
+        : {}),
+      ...(typeof faq.answerHinglish === 'string' && faq.answerHinglish.trim()
+        ? { answerHinglish: faq.answerHinglish.trim() }
+        : {}),
       keywords: normalizeStrArray(faq.keywords),
     })),
     requestTypes: sanitizedRequestTypes,

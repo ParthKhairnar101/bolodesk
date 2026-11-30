@@ -154,6 +154,8 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
           id: uniqueId('faq'),
           question: 'New frequently asked question?',
           answer: 'Clear, helpful answer for customers.',
+          answerHi: '',
+          answerHinglish: '',
           keywords: ['info'],
         },
       ],
@@ -633,7 +635,9 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                       </button>
                     </div>
                     <div>
-                      <label className="block text-[11px] text-[#727B78] mb-1">Answer</label>
+                      <label className="block text-[11px] text-[#727B78] mb-1">
+                        Answer (English / Default)
+                      </label>
                       <textarea
                         rows={2}
                         value={faq.answer}
@@ -644,6 +648,40 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                         }}
                         className="w-full px-3 py-2 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg"
                       />
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-[#727B78] mb-1">
+                          Answer (Hindi — Optional)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={faq.answerHi || ''}
+                          placeholder="Optional Devanagari Hindi answer"
+                          onChange={(e) => {
+                            const next = [...draft.faqs];
+                            next[idx] = { ...faq, answerHi: e.target.value };
+                            setDraft({ ...draft, faqs: next });
+                          }}
+                          className="w-full px-3 py-2 text-xs bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[#727B78] mb-1">
+                          Answer (Hinglish — Optional)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={faq.answerHinglish || ''}
+                          placeholder="Optional Roman Hinglish answer"
+                          onChange={(e) => {
+                            const next = [...draft.faqs];
+                            next[idx] = { ...faq, answerHinglish: e.target.value };
+                            setDraft({ ...draft, faqs: next });
+                          }}
+                          className="w-full px-3 py-2 text-xs bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg"
+                        />
+                      </div>
                     </div>
                     <div>
                       <label className="block text-[11px] text-[#727B78] mb-1">

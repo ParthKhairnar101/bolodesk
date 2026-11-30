@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSampleBusinessConfig } from './db.ts';
-import type { ConversationSession, SupportedLanguage } from './types.ts';
+import type { ConversationSession, ServiceRequestRecord, SupportedLanguage } from './types.ts';
 import {
   createInitialGreeting,
   createLanguageSwitchMessage,
   escalateConversationSession,
   extractPhone,
+  normalizeDateAnswer,
   normalizePatientName,
   processCustomerMessage,
 } from './workflowEngine.ts';
@@ -463,4 +464,297 @@ test('Time field prefill and ASCII keyword word boundaries prevent false matches
   );
   assert.equal(orderMatch.session.state, 'collecting_fields');
   assert.equal(orderMatch.session.collectedData.pickup_time, '5:30 PM');
+});
+
+test('1. Affirmative reply after service_detail offer starts Appointment Booking with prepopulated service without auto-submitting', () => {
+  const business = createSampleBusinessConfig();
+
+  // English reproduction flow
+  let session = makeSession('en');
+  session = processCustomerMessage(
+    session,
+    business,
+    'Hi, I wanted to get a general consultation with the dentist.',
+    nextReqId
+  ).session;
+
+  const detailMsg = session.messages[session.messages.length - 1];
+  assert.equal(detailMsg?.metadata?.intent, 'service_detail');
+  assert.equal(detailMsg?.metadata?.serviceName, 'General Dental Consultation');
+  assert.match(detailMsg?.content || '', /Would you like to submit a request for this service\?/i);
+
+  const afterYes = processCustomerMessage(session, business, 'Yes', nextReqId);
+  assert.equal(afterYes.createdOrUpdatedRequest, null);
+  assert.equal(afterYes.session.state, 'collecting_fields');
+  assert.equal(afterYes.session.activeRequestTypeId, 'req_appointment');
+  assert.equal(afterYes.session.collectedData.service_name, 'General Dental Consultation');
+  assert.equal(afterYes.session.pendingFieldKey, 'patient_name');
+
+  // Hinglish ("Haan") and Hindi ("हाँ") affirmative replies also start the offered booking
+  const afterHaan = processCustomerMessage(session, business, 'Haan', nextReqId);
+  assert.equal(afterHaan.session.state, 'collecting_fields');
+  assert.equal(afterHaan.session.language, 'hinglish');
+  assert.equal(afterHaan.session.collectedData.service_name, 'General Dental Consultation');
+  assert.equal(afterHaan.session.pendingFieldKey, 'patient_name');
+
+  const afterHi = processCustomerMessage(session, business, 'हाँ', nextReqId);
+  assert.equal(afterHi.session.state, 'collecting_fields');
+  assert.equal(afterHi.session.language, 'hi');
+  assert.equal(afterHi.session.collectedData.service_name, 'General Dental Consultation');
+  assert.equal(afterHi.session.pendingFieldKey, 'patient_name');
+
+  // Negative check: unrelated "Yes" after a greeting or FAQ must NOT start a booking
+  const greetingSession: ConversationSession = {
+    ...makeSession('en'),
+    messages: [
+      {
+        id: 'msg_greet',
+        role: 'assistant',
+        content: createInitialGreeting(business, 'en'),
+        language: 'en',
+        timestamp: new Date().toISOString(),
+        metadata: { intent: 'greeting' },
+      },
+    ],
+  };
+  const unrelatedYes = processCustomerMessage(greetingSession, business, 'Yes', nextReqId);
+  assert.equal(unrelatedYes.session.state, 'idle');
+  assert.equal(unrelatedYes.session.activeRequestTypeId, null);
+
+  const faqSession = processCustomerMessage(makeSession('en'), business, 'What is the consultation fee?', nextReqId).session;
+  const yesAfterFaq = processCustomerMessage(faqSession, business, 'Yes', nextReqId);
+  assert.equal(yesAfterFaq.session.state, 'idle');
+  assert.equal(yesAfterFaq.session.activeRequestTypeId, null);
+});
+
+test('2. Post-submission status questions clarify submitted/pending clinic review without claiming appointment is booked', () => {
+  const business = createSampleBusinessConfig();
+  const confirmSession: ConversationSession = {
+    ...makeSession('hinglish'),
+    state: 'awaiting_confirmation',
+    activeRequestTypeId: 'req_appointment',
+    collectedData: {
+      patient_name: 'Rohan Sharma',
+      mobile_number: '9876543210',
+      service_name: 'General Dental Consultation',
+      preferred_date: 'Tomorrow',
+      preferred_slot: 'Evening (4:30 PM - 8:00 PM)',
+    },
+  };
+
+  const submitRes = processCustomerMessage(confirmSession, business, 'Haan', nextReqId);
+  assert.equal(submitRes.session.state, 'submitted');
+  assert.ok(submitRes.createdOrUpdatedRequest);
+  const linkedReq: ServiceRequestRecord = submitRes.createdOrUpdatedRequest;
+  const reqId = linkedReq.id;
+
+  // Hinglish reproduction: "Mera appointment book ho gaya?"
+  const hinglishStatus = processCustomerMessage(
+    submitRes.session,
+    business,
+    'Mera appointment book ho gaya?',
+    nextReqId,
+    { existingLinkedRequest: linkedReq }
+  );
+  const hMsg = hinglishStatus.session.messages[hinglishStatus.session.messages.length - 1];
+  assert.equal(hinglishStatus.session.state, 'submitted');
+  assert.equal(hinglishStatus.session.linkedRequestId, reqId);
+  assert.equal(hMsg?.language, 'hinglish');
+  assert.equal(hMsg?.metadata?.intent, 'request_status');
+  assert.match(hMsg?.content || '', new RegExp(reqId));
+  assert.match(hMsg?.content || '', /submit ho chuka hai/i);
+  assert.match(hMsg?.content || '', /confirm ya book nahi hua/i);
+  assert.doesNotMatch(hMsg?.content || '', /walk-in/i);
+
+  // English status check
+  const enStatus = processCustomerMessage(
+    submitRes.session,
+    business,
+    'Is my appointment booked yet?',
+    nextReqId,
+    { existingLinkedRequest: linkedReq }
+  );
+  const eMsg = enStatus.session.messages[enStatus.session.messages.length - 1];
+  assert.equal(enStatus.session.state, 'submitted');
+  assert.equal(enStatus.session.linkedRequestId, reqId);
+  assert.equal(eMsg?.language, 'en');
+  assert.match(eMsg?.content || '', new RegExp(reqId));
+  assert.match(eMsg?.content || '', /submitted/i);
+  assert.match(eMsg?.content || '', /not confirmed or booked yet/i);
+
+  // Hindi status check
+  const hiStatus = processCustomerMessage(
+    submitRes.session,
+    business,
+    'क्या मेरा अपॉइंटमेंट बुक हो गया?',
+    nextReqId,
+    { existingLinkedRequest: linkedReq }
+  );
+  const hiMsg = hiStatus.session.messages[hiStatus.session.messages.length - 1];
+  assert.equal(hiStatus.session.state, 'submitted');
+  assert.equal(hiStatus.session.linkedRequestId, reqId);
+  assert.equal(hiMsg?.language, 'hi');
+  assert.match(hiMsg?.content || '', new RegExp(reqId));
+  assert.match(hiMsg?.content || '', /सबमिट हो चुका है/);
+  assert.match(hiMsg?.content || '', /कन्फर्म या बुक नहीं हुआ/);
+
+  // Normal clinic policy / walk-in question must still answer the walk-in FAQ
+  const walkinRes = processCustomerMessage(
+    enStatus.session,
+    business,
+    'Do you accept walk-in patients or only appointments?',
+    nextReqId,
+    { existingLinkedRequest: linkedReq }
+  );
+  const wMsg = walkinRes.session.messages[walkinRes.session.messages.length - 1];
+  assert.equal(walkinRes.session.state, 'submitted');
+  assert.equal(wMsg?.metadata?.intent, 'faq');
+  assert.match(wMsg?.content || '', /walk-ins are accommodated/i);
+});
+
+test('3. preferred_slot is never silently prefilled by name, phone, service, or date-only inputs, while valid slot words still prefill', () => {
+  const business = createSampleBusinessConfig();
+  let session = makeSession('en');
+
+  session = processCustomerMessage(session, business, 'Book an appointment', nextReqId).session;
+  assert.equal(session.pendingFieldKey, 'patient_name');
+  assert.equal(session.collectedData.preferred_slot, undefined);
+
+  session = processCustomerMessage(session, business, 'I am Rohan Sharma', nextReqId).session;
+  assert.equal(session.collectedData.patient_name, 'Rohan Sharma');
+  assert.equal(session.collectedData.preferred_slot, undefined);
+  assert.equal(session.pendingFieldKey, 'mobile_number');
+
+  session = processCustomerMessage(session, business, '9876543210', nextReqId).session;
+  assert.equal(session.collectedData.mobile_number, '9876543210');
+  assert.equal(session.collectedData.preferred_slot, undefined);
+  assert.equal(session.pendingFieldKey, 'service_name');
+
+  session = processCustomerMessage(session, business, 'Teeth Cleaning & Polishing', nextReqId).session;
+  assert.equal(session.collectedData.service_name, 'Teeth Cleaning & Polishing');
+  assert.equal(session.collectedData.preferred_slot, undefined);
+  assert.equal(session.pendingFieldKey, 'preferred_date');
+
+  // Entering weekday or relative date must NOT prefill preferred_slot; it must explicitly prompt preferred_slot
+  const wednesdayRes = processCustomerMessage(session, business, 'Wednesday', nextReqId);
+  assert.equal(wednesdayRes.session.collectedData.preferred_date, 'Wednesday');
+  assert.equal(wednesdayRes.session.collectedData.preferred_slot, undefined);
+  assert.equal(wednesdayRes.session.pendingFieldKey, 'preferred_slot');
+  assert.match(
+    wednesdayRes.session.messages[wednesdayRes.session.messages.length - 1]?.content || '',
+    /time window/i
+  );
+
+  const kalRes = processCustomerMessage(session, business, 'kal', nextReqId);
+  assert.equal(kalRes.session.collectedData.preferred_date, 'Tomorrow');
+  assert.equal(kalRes.session.collectedData.preferred_slot, undefined);
+  assert.equal(kalRes.session.pendingFieldKey, 'preferred_slot');
+
+  // Explicit slot words ("morning", "subah", "evening", "shaam") still match properly
+  for (const [input, expected] of [
+    ['morning', 'Morning (9:30 AM - 1:00 PM)'],
+    ['subah', 'Morning (9:30 AM - 1:00 PM)'],
+    ['evening', 'Evening (4:30 PM - 8:00 PM)'],
+    ['shaam', 'Evening (4:30 PM - 8:00 PM)'],
+  ] as const) {
+    const slotRes = processCustomerMessage(
+      makeSession('en'),
+      business,
+      `Book teeth cleaning for ${input}`,
+      nextReqId
+    );
+    assert.equal(slotRes.session.collectedData.preferred_slot, expected, `Input "${input}" should match "${expected}"`);
+  }
+});
+
+test('4. Seeded FAQs return Hindi/Hinglish answers when available and legacy English-only FAQs do not append mismatched follow-ups', () => {
+  const business = createSampleBusinessConfig();
+
+  // Seeded Arogya Care FAQs have localized answers
+  const hiParking = processCustomerMessage(makeSession('hi'), business, 'क्या पार्किंग उपलब्ध है?', nextReqId);
+  const hiFaqBusiness = {
+    ...business,
+    faqs: business.faqs.map((f) =>
+      f.id === 'faq_parking' ? { ...f, keywords: [...f.keywords, 'पार्किंग'] } : f
+    ),
+  };
+  const hiRes = processCustomerMessage(makeSession('hi'), hiFaqBusiness, 'क्या पार्किंग उपलब्ध है?', nextReqId);
+  const hiReply = hiRes.session.messages[hiRes.session.messages.length - 1]?.content || '';
+  assert.equal(hiParking.session.state, 'idle');
+  assert.match(hiReply, /दोपहिया वाहन पार्किंग/);
+  assert.doesNotMatch(hiReply, /two-wheeler parking is available/i);
+
+  const hinglishRes = processCustomerMessage(makeSession('hinglish'), business, 'Parking kahan hai?', nextReqId);
+  const hinglishReply = hinglishRes.session.messages[hinglishRes.session.messages.length - 1]?.content || '';
+  assert.match(hinglishReply, /two-wheeler parking available hai/i);
+  assert.doesNotMatch(hinglishReply, /Yes, two-wheeler parking is available right outside/i);
+
+  // Backward compatibility: custom/legacy FAQ without answerHi or answerHinglish falls back cleanly to English without appending Hindi/Hinglish sentence
+  const legacyBusiness = {
+    ...business,
+    faqs: [
+      {
+        id: 'faq_legacy',
+        question: 'Do you accept credit cards?',
+        answer: 'Yes, all major credit and debit cards are accepted at the reception.',
+        keywords: ['credit', 'cards', 'payment'],
+      },
+    ],
+  };
+
+  const legacyHi = processCustomerMessage(
+    makeSession('hi'),
+    {
+      ...legacyBusiness,
+      faqs: [{ ...legacyBusiness.faqs[0], keywords: ['credit', 'कार्ड'] }],
+    },
+    'क्या आप क्रेडिट कार्ड स्वीकार करते हैं?',
+    nextReqId
+  );
+  assert.equal(
+    legacyHi.session.messages[legacyHi.session.messages.length - 1]?.content,
+    'Yes, all major credit and debit cards are accepted at the reception.'
+  );
+
+  const legacyHinglish = processCustomerMessage(makeSession('hinglish'), legacyBusiness, 'Credit cards chalta hai kya?', nextReqId);
+  assert.equal(
+    legacyHinglish.session.messages[legacyHinglish.session.messages.length - 1]?.content,
+    'Yes, all major credit and debit cards are accepted at the reception.'
+  );
+});
+
+test('5. Direct pending date field normalizes relative dates (kal/कल/tomorrow -> Tomorrow, aaj/आज/today -> Today) while preserving specific dates and weekdays', () => {
+  const business = createSampleBusinessConfig();
+  const baseCollected = {
+    patient_name: 'Rohan Sharma',
+    mobile_number: '9876543210',
+    service_name: 'Teeth Cleaning & Polishing',
+  };
+
+  assert.equal(normalizeDateAnswer('kal'), 'Tomorrow');
+  assert.equal(normalizeDateAnswer('कल'), 'Tomorrow');
+  assert.equal(normalizeDateAnswer('tomorrow'), 'Tomorrow');
+  assert.equal(normalizeDateAnswer('aaj'), 'Today');
+  assert.equal(normalizeDateAnswer('आज'), 'Today');
+  assert.equal(normalizeDateAnswer('today'), 'Today');
+  assert.equal(normalizeDateAnswer('15 Dec'), '15 Dec');
+  assert.equal(normalizeDateAnswer('30/11/2026'), '30/11/2026');
+  assert.equal(normalizeDateAnswer('Wednesday'), 'Wednesday');
+
+  for (const [input, expected] of [
+    ['kal', 'Tomorrow'],
+    ['कल', 'Tomorrow'],
+    ['tomorrow', 'Tomorrow'],
+    ['aaj', 'Today'],
+    ['आज', 'Today'],
+    ['today', 'Today'],
+    ['15 Dec', '15 Dec'],
+    ['30/11/2026', '30/11/2026'],
+    ['Wednesday', 'Wednesday'],
+  ] as const) {
+    const dateSession = makeSessionAtField('en', 'preferred_date', baseCollected);
+    const res = processCustomerMessage(dateSession, business, input, nextReqId);
+    assert.equal(res.session.collectedData.preferred_date, expected, `Pending date "${input}" should store "${expected}"`);
+    assert.equal(res.session.pendingFieldKey, 'preferred_slot');
+  }
 });

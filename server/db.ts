@@ -158,6 +158,10 @@ export function createSampleBusinessConfig(): BusinessConfig {
         question: 'What is the consultation fee?',
         answer:
           'A general dental consultation is Rs. 400, which includes a full oral check-up and treatment estimate. Digital X-rays, if needed, are Rs. 350.',
+        answerHi:
+          'सामान्य डेंटल कंसल्टेशन शुल्क 400 रुपये है, जिसमें पूरी मौखिक जाँच और उपचार का अनुमान शामिल है। आवश्यकता पड़ने पर डिजिटल एक्स-रे का शुल्क 350 रुपये है।',
+        answerHinglish:
+          'General dental consultation fee Rs. 400 hai, jisme full oral check-up aur treatment estimate shamil hai. Agar digital X-ray ki zaroorat ho toh woh Rs. 350 ka hota hai.',
         keywords: ['fee', 'fees', 'price', 'cost', 'charge', 'charges', 'kitna', 'paisa', 'kharcha', 'rupees'],
       },
       {
@@ -165,6 +169,10 @@ export function createSampleBusinessConfig(): BusinessConfig {
         question: 'Do you accept walk-in patients or only appointments?',
         answer:
           'We recommend booking a slot in advance so you do not have to wait, especially in the evenings. Walk-ins are accommodated between scheduled visits.',
+        answerHi:
+          'हम पहले से अपॉइंटमेंट स्लॉट बुक करने की सलाह देते हैं ताकि आपको इंतज़ार न करना पड़े, खासकर शाम के समय। निर्धारित विज़िट के बीच वॉक-इन मरीज़ों को भी देखा जाता है।',
+        answerHinglish:
+          'Hum recommend karte hain ki aap pehle se slot book kar lein taaki aapko wait na karna pade, khaaskar shaam ko. Scheduled visits ke beech mein walk-in patients ko bhi dekha jata hai.',
         keywords: ['walk-in', 'walkin', 'appointment', 'bina', 'wait', 'direct', 'aa sakte'],
       },
       {
@@ -172,6 +180,10 @@ export function createSampleBusinessConfig(): BusinessConfig {
         question: 'What payment methods are accepted?',
         answer:
           'We accept UPI (Google Pay, PhonePe, Paytm), debit/credit cards, and cash at the front desk. Itemised receipts are provided for insurance claims.',
+        answerHi:
+          'हम फ्रंट डेस्क पर UPI (Google Pay, PhonePe, Paytm), डेबिट/क्रेडिट कार्ड और नकद भुगतान स्वीकार करते हैं। बीमा क्लेम के लिए विस्तृत रसीद दी जाती है।',
+        answerHinglish:
+          'Hum front desk par UPI (Google Pay, PhonePe, Paytm), debit/credit card aur cash accept karte hain. Insurance claim ke liye proper bill bhi diya jata hai.',
         keywords: ['upi', 'gpay', 'phonepe', 'card', 'cash', 'payment', 'pay', 'insurance', 'bill'],
       },
       {
@@ -179,6 +191,10 @@ export function createSampleBusinessConfig(): BusinessConfig {
         question: 'Is parking available near the clinic?',
         answer:
           'Yes, two-wheeler parking is available right outside the clinic entrance, and paid street parking is available along 12th Main Road.',
+        answerHi:
+          'जी हाँ, क्लिनिक के प्रवेश द्वार के ठीक बाहर दोपहिया वाहन पार्किंग उपलब्ध है, और 12th Main Road पर पेड स्ट्रीट पार्किंग मिल जाती है।',
+        answerHinglish:
+          'Haan, clinic ke gate ke bilkul bahar two-wheeler parking available hai, aur 12th Main Road par paid street parking mil jati hai.',
         keywords: ['parking', 'car', 'bike', 'scooter', 'address', 'location', 'kahan', 'kidhar'],
       },
     ],
