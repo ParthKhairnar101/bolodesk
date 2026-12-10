@@ -31,7 +31,9 @@ import {
   escalateConversationSession,
   findNextPendingField,
   getFieldPrompt,
-  processCustomerMessage,
+  hasHouseOrLandmarkDetail,
+  processCustomerMessageWithInterpreter,
+  syncFieldStates,
 } from './workflowEngine.ts';
 import {
   getVoiceStatus,
@@ -108,7 +110,11 @@ export function createApiRouter(): express.Router {
 
       const rawHint = typeof req.body?.languageHint === 'string' ? req.body.languageHint.trim() : 'auto';
       const languageHint: SttLanguageHint =
-        rawHint === 'en' || rawHint === 'hi' || rawHint === 'hinglish' || rawHint === 'auto'
+        rawHint === 'en' ||
+        rawHint === 'hi' ||
+        rawHint === 'hinglish' ||
+        rawHint === 'mr' ||
+        rawHint === 'auto'
           ? rawHint
           : 'auto';
 
@@ -272,7 +278,9 @@ export function createApiRouter(): express.Router {
       state: 'idle',
       activeRequestTypeId: null,
       collectedData: {},
+      fieldStates: {},
       pendingFieldKey: null,
+      pendingAddressDetailKey: null,
       askedOptionalKeys: [],
       messages: [greeting],
       linkedRequestId: null,
@@ -293,61 +301,71 @@ export function createApiRouter(): express.Router {
     res.json({ session });
   });
 
-  router.post('/desk/conversations/:id/message', (req, res) => {
-    const session = getConversationById(req.params.id);
-    if (!session) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
-    }
-
-    const business = getConversationBusinessOr404(session, res);
-    if (!business) return;
-
-    const messageText = req.body?.message;
-    const explicitRequestTypeId = req.body?.requestTypeId;
-    const explicitAction = req.body?.action;
-
-    if (!isNonEmptyString(messageText) || messageText.trim().length > 1200) {
-      res.status(400).json({ error: 'Message text is required (max 1200 characters).' });
-      return;
-    }
-
-    if (explicitRequestTypeId !== undefined) {
-      if (
-        !isNonEmptyString(explicitRequestTypeId) ||
-        !business.requestTypes.some((rt) => rt.id === explicitRequestTypeId.trim())
-      ) {
-        res.status(400).json({ error: 'Selected request type does not belong to this business.' });
+  router.post('/desk/conversations/:id/message', async (req, res, next) => {
+    try {
+      const session = getConversationById(req.params.id);
+      if (!session) {
+        res.status(404).json({ error: 'Conversation not found.' });
         return;
       }
+
+      const business = getConversationBusinessOr404(session, res);
+      if (!business) return;
+
+      const messageText = req.body?.message;
+      const explicitRequestTypeId = req.body?.requestTypeId;
+      const explicitAction = req.body?.action;
+
+      if (!isNonEmptyString(messageText) || messageText.trim().length > 1200) {
+        res.status(400).json({ error: 'Message text is required (max 1200 characters).' });
+        return;
+      }
+
+      if (explicitRequestTypeId !== undefined) {
+        if (
+          !isNonEmptyString(explicitRequestTypeId) ||
+          !business.requestTypes.some((rt) => rt.id === explicitRequestTypeId.trim())
+        ) {
+          res.status(400).json({ error: 'Selected request type does not belong to this business.' });
+          return;
+        }
+      }
+
+      if (explicitAction !== undefined && explicitAction !== 'confirm' && explicitAction !== 'cancel') {
+        res.status(400).json({ error: 'Invalid conversation action.' });
+        return;
+      }
+
+      const existingLinkedRequest = session.linkedRequestId
+        ? getServiceRequestById(session.linkedRequestId)
+        : null;
+
+      const result = await processCustomerMessageWithInterpreter(
+        session,
+        business,
+        messageText,
+        generateRequestId,
+        {
+          explicitRequestTypeId:
+            typeof explicitRequestTypeId === 'string' ? explicitRequestTypeId.trim() : undefined,
+          explicitAction,
+          existingLinkedRequest,
+        }
+      );
+
+      const savedSession = saveConversation(result.session);
+      let savedRequest = null;
+      if (result.createdOrUpdatedRequest) {
+        savedRequest = saveServiceRequest(result.createdOrUpdatedRequest);
+      }
+
+      res.json({
+        session: savedSession,
+        request: savedRequest,
+      });
+    } catch (err) {
+      next(err);
     }
-
-    if (explicitAction !== undefined && explicitAction !== 'confirm' && explicitAction !== 'cancel') {
-      res.status(400).json({ error: 'Invalid conversation action.' });
-      return;
-    }
-
-    const existingLinkedRequest = session.linkedRequestId
-      ? getServiceRequestById(session.linkedRequestId)
-      : null;
-
-    const result = processCustomerMessage(session, business, messageText, generateRequestId, {
-      explicitRequestTypeId:
-        typeof explicitRequestTypeId === 'string' ? explicitRequestTypeId.trim() : undefined,
-      explicitAction,
-      existingLinkedRequest,
-    });
-
-    const savedSession = saveConversation(result.session);
-    let savedRequest = null;
-    if (result.createdOrUpdatedRequest) {
-      savedRequest = saveServiceRequest(result.createdOrUpdatedRequest);
-    }
-
-    res.json({
-      session: savedSession,
-      request: savedRequest,
-    });
   });
 
   router.post('/desk/conversations/:id/language', (req, res) => {
@@ -430,16 +448,30 @@ export function createApiRouter(): express.Router {
 
     let nextState = session.state;
     let nextPendingFieldKey = session.pendingFieldKey;
+    let nextPendingAddressDetailKey: string | null = session.pendingAddressDetailKey || null;
+    if (
+      nextPendingAddressDetailKey &&
+      (!cleaned[nextPendingAddressDetailKey] || hasHouseOrLandmarkDetail(cleaned[nextPendingAddressDetailKey]))
+    ) {
+      nextPendingAddressDetailKey = null;
+    }
     const nextMessages = [...session.messages];
+    let nextFieldStates = session.fieldStates || {};
 
     if (
       activeReq &&
       (session.state === 'collecting_fields' || session.state === 'awaiting_confirmation')
     ) {
-      const nextPending = findNextPendingField(activeReq, cleaned, session.askedOptionalKeys);
+      const nextPending = findNextPendingField(
+        activeReq,
+        cleaned,
+        session.askedOptionalKeys,
+        nextPendingAddressDetailKey
+      );
       if (!nextPending) {
         nextState = 'awaiting_confirmation';
         nextPendingFieldKey = null;
+        nextPendingAddressDetailKey = null;
         if (session.state !== 'awaiting_confirmation') {
           nextMessages.push({
             id: uid('msg'),
@@ -463,13 +495,22 @@ export function createApiRouter(): express.Router {
           });
         }
       }
+      nextFieldStates = syncFieldStates(
+        activeReq,
+        cleaned,
+        session.fieldStates,
+        nextPendingAddressDetailKey,
+        false
+      );
     }
 
     const updated = saveConversation({
       ...session,
       state: nextState,
       collectedData: cleaned,
+      fieldStates: nextFieldStates,
       pendingFieldKey: nextPendingFieldKey,
+      pendingAddressDetailKey: nextPendingAddressDetailKey,
       messages: nextMessages,
     });
     res.json({ session: updated });

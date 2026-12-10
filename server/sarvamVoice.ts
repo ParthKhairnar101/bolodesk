@@ -44,7 +44,7 @@ export function getVoiceStatus(): VoiceStatusPayload {
     sttModel: 'saaras:v4',
     ttsModel: 'bulbul:v4-flash',
     maxRecordingSeconds: MAX_RECORDING_SECONDS,
-    supportedLanguages: ['en', 'hi', 'hinglish'],
+    supportedLanguages: ['en', 'hi', 'hinglish', 'mr'],
   };
 }
 
@@ -154,12 +154,23 @@ function mapSarvamLangCode(
   fallbackHint: SttLanguageHint
 ): SupportedLanguage {
   const baseFallback: SupportedLanguage =
-    fallbackHint === 'auto' ? supportedLanguages[0] || 'en' : fallbackHint;
+    sarvamCode === 'mr-IN' && supportedLanguages.includes('mr')
+      ? 'mr'
+      : fallbackHint === 'auto'
+        ? supportedLanguages[0] || 'en'
+        : fallbackHint;
 
-  // Text-aware check resolves mixed Hinglish vs pure Hindi vs English reliably
+  // Text-aware check resolves Marathi, Hindi, Hinglish, and English reliably
   const detectedFromText = detectLanguageFromText(transcript, baseFallback, supportedLanguages);
+  if (detectedFromText === 'mr' && supportedLanguages.includes('mr')) {
+    return 'mr';
+  }
   if (detectedFromText === 'hinglish') {
     return 'hinglish';
+  }
+
+  if (sarvamCode === 'mr-IN' && supportedLanguages.includes('mr')) {
+    return 'mr';
   }
 
   if (sarvamCode === 'hi-IN') {
@@ -191,12 +202,13 @@ export async function transcribeWithSarvam(
   const wavMeta = validateWavBuffer(wavBuffer);
   const modeUsed: 'transcribe' | 'codemix' =
     languageHint === 'hinglish' || languageHint === 'auto' ? 'codemix' : 'transcribe';
+  const sarvamLanguageCodeParam = languageHint === 'mr' ? 'mr-IN' : 'unknown';
 
   const formData = new FormData();
   const audioBytes = new Uint8Array(wavBuffer);
   formData.append('file', new Blob([audioBytes], { type: 'audio/wav' }), 'recording.wav');
   formData.append('model', 'saaras:v4');
-  formData.append('language_code', 'unknown');
+  formData.append('language_code', sarvamLanguageCodeParam);
   formData.append('mode', modeUsed);
 
   let response: Response;
@@ -269,14 +281,14 @@ export interface SynthesizeResult {
   audioBase64: string;
   mimeType: string;
   language: SupportedLanguage;
-  targetLanguageCode: 'en-IN' | 'hi-IN';
+  targetLanguageCode: 'en-IN' | 'hi-IN' | 'mr-IN';
   speaker: string;
   model: string;
 }
 
 const TTS_VOICE_BY_LANGUAGE: Record<
   SupportedLanguage,
-  { targetLanguageCode: 'en-IN' | 'hi-IN'; speaker: string }
+  { targetLanguageCode: 'en-IN' | 'hi-IN' | 'mr-IN'; speaker: string }
 > = {
   en: {
     targetLanguageCode: 'en-IN',
@@ -289,6 +301,10 @@ const TTS_VOICE_BY_LANGUAGE: Record<
   hinglish: {
     targetLanguageCode: 'hi-IN',
     speaker: 'ishita_enhi_companion',
+  },
+  mr: {
+    targetLanguageCode: 'mr-IN',
+    speaker: 'ishita_mr_conversational',
   },
 };
 

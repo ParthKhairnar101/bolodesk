@@ -51,6 +51,7 @@ const LANGUAGE_LABELS: Record<SupportedLanguage, string> = {
   en: 'English',
   hi: 'हिन्दी',
   hinglish: 'Hinglish',
+  mr: 'मराठी',
 };
 
 function formatTime(iso: string): string {
@@ -271,7 +272,14 @@ export function CustomerVoiceDeskView({
         text: 'नमस्ते, आपके क्लिनिक के खुलने का समय और शुल्क क्या है?',
       });
     }
-    return prompts.slice(0, 4);
+    if (business.supportedLanguages.includes('mr')) {
+      prompts.push({
+        label: 'वेळ व शुल्क (मराठी)',
+        lang: 'mr',
+        text: 'नमस्कार, तुमच्या क्लिनिकची वेळ आणि तपासणी शुल्क किती आहे?',
+      });
+    }
+    return prompts.slice(0, 5);
   }, [business]);
 
   const getOrSynthesizeAudioUrl = useCallback(
@@ -633,9 +641,14 @@ export function CustomerVoiceDeskView({
             setIsTranscribing(true);
             try {
               const wavResult = await convertBlobToMono16kWav(recordedBlob);
-              const hint = business.supportedLanguages.includes('hinglish')
-                ? 'hinglish'
-                : session.language;
+              const hint =
+                session.language === 'mr'
+                  ? 'mr'
+                  : session.language === 'hi'
+                    ? 'hi'
+                    : business.supportedLanguages.includes('hinglish')
+                      ? 'hinglish'
+                      : session.language;
               const sttRes = await api.transcribeAudio(wavResult.wavBlob, hint, session.id);
               if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) return;
 
@@ -1163,7 +1176,7 @@ export function CustomerVoiceDeskView({
                   : isPreparingVoice
                     ? 'Requesting microphone permission…'
                     : isRecording
-                      ? 'Listening… speak in English, Hindi, or Hinglish (25s max)'
+                      ? 'Listening… speak in English, Hindi, Hinglish, or Marathi (25s max)'
                       : isTranscribing
                         ? 'Converting to 16 kHz mono WAV & transcribing…'
                         : voiceConfigured
@@ -1187,10 +1200,12 @@ export function CustomerVoiceDeskView({
                 disabled={sending || isRecording || isTranscribing}
                 placeholder={
                   session.language === 'hi'
-                    ? 'या यहाँ टाइप करें (हिन्दी, English, या Hinglish)…'
-                    : session.language === 'hinglish'
-                      ? 'Ya yahan type karein (English, Hindi, ya Hinglish)…'
-                      : 'Or type your message in English, Hindi, or Hinglish…'
+                    ? 'या यहाँ टाइप करें (हिन्दी, मराठी, English, या Hinglish)…'
+                    : session.language === 'mr'
+                      ? 'किंवा येथे टाइप करा (मराठी, English, हिन्दी, Hinglish)…'
+                      : session.language === 'hinglish'
+                        ? 'Ya yahan type karein (English, Hindi, Marathi, ya Hinglish)…'
+                        : 'Or type your message in English, Hindi, Hinglish, or Marathi…'
                 }
                 className="flex-1 min-w-0 px-3.5 py-2 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg text-[#161B1A] placeholder:text-[#727B78] focus:outline-none focus:border-[#0F766E]"
               />
@@ -1340,6 +1355,7 @@ export function CustomerVoiceDeskView({
                     {activeRequestType.fields.map((field) => {
                       const val = session.collectedData[field.key];
                       const isPending = session.pendingFieldKey === field.key;
+                      const needsAddressDetail = session.pendingAddressDetailKey === field.key;
                       return (
                         <div key={field.key} className="py-2.5 flex items-baseline justify-between gap-4">
                           <dt className="text-xs text-[#4B5553]">
@@ -1350,14 +1366,22 @@ export function CustomerVoiceDeskView({
                           </dt>
                           <dd
                             className={`text-xs font-medium text-right ${
-                              val
-                                ? 'text-[#161B1A] tabular-nums'
-                                : isPending
-                                  ? 'text-[#0F766E]'
-                                  : 'text-[#727B78]'
+                              needsAddressDetail
+                                ? 'text-[#B45309] tabular-nums'
+                                : val
+                                  ? 'text-[#161B1A] tabular-nums'
+                                  : isPending
+                                    ? 'text-[#0F766E]'
+                                    : 'text-[#727B78]'
                             }`}
                           >
-                            {val || (isPending ? 'Awaiting reply' : 'Not provided')}
+                            {val
+                              ? needsAddressDetail
+                                ? `${val} (Needs flat/landmark)`
+                                : val
+                              : isPending
+                                ? 'Awaiting reply'
+                                : 'Not provided'}
                           </dd>
                         </div>
                       );

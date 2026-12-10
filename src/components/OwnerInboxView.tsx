@@ -36,6 +36,7 @@ const LANG_LABEL: Record<SupportedLanguage, string> = {
   en: 'English',
   hi: 'हिन्दी',
   hinglish: 'Hinglish',
+  mr: 'मराठी',
 };
 
 function formatDateTime(iso: string): string {

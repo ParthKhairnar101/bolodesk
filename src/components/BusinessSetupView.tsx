@@ -32,11 +32,13 @@ const LANGUAGE_OPTIONS: Array<{ id: SupportedLanguage; label: string; note: stri
   { id: 'en', label: 'English', note: 'Standard English responses & prompts' },
   { id: 'hi', label: 'हिन्दी (Hindi)', note: 'Devanagari Hindi responses & prompts' },
   { id: 'hinglish', label: 'Hinglish', note: 'Natural Roman Hindi-English conversational mix' },
+  { id: 'mr', label: 'मराठी (Marathi)', note: 'Devanagari Marathi responses & prompts' },
 ];
 
 const FIELD_TYPES: Array<{ value: FieldType; label: string }> = [
   { value: 'text', label: 'Text' },
   { value: 'phone', label: 'Mobile Number' },
+  { value: 'address', label: 'Address (Locality + Flat/Landmark)' },
   { value: 'date', label: 'Date' },
   { value: 'time', label: 'Time' },
   { value: 'select', label: 'Select Options' },
@@ -156,6 +158,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
           answer: 'Clear, helpful answer for customers.',
           answerHi: '',
           answerHinglish: '',
+          answerMr: '',
           keywords: ['info'],
         },
       ],
@@ -180,6 +183,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
           promptEn: 'May I have your full name?',
           promptHi: 'कृपया अपना पूरा नाम बताएं।',
           promptHinglish: 'Apna poora naam bata dijiye please.',
+          promptMr: 'कृपया तुमचे पूर्ण नाव सांगा.',
         },
         {
           key: 'mobile_number',
@@ -191,6 +195,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
           promptEn: 'Please share your 10-digit mobile number.',
           promptHi: 'कृपया अपना 10 अंकों का मोबाइल नंबर बताएं।',
           promptHinglish: 'Apna 10-digit mobile number share kar dijiye.',
+          promptMr: 'कृपया तुमचा १० अंकी मोबाईल नंबर सांगा.',
         },
       ],
     };
@@ -213,6 +218,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
           promptEn: 'Please provide this detail.',
           promptHi: 'कृपया यह जानकारी दें।',
           promptHinglish: 'Please yeh detail bata dijiye.',
+          promptMr: 'कृपया ही माहिती सांगा.',
         };
         return { ...rt, fields: [...rt.fields, newField] };
       }),
@@ -374,7 +380,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                   Select which languages customers can converse in and switch between mid-session.
                 </p>
 
-                <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
                   {LANGUAGE_OPTIONS.map((opt) => {
                     const enabled = draft.supportedLanguages.includes(opt.id);
                     return (
@@ -590,7 +596,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                     Frequently Asked Questions
                   </h2>
                   <p className="mt-1 text-xs text-[#4B5553]">
-                    Instant answers matched against customer questions in English, Hindi, or Hinglish.
+                    Instant answers matched against customer questions in English, Hindi, Hinglish, or Marathi.
                   </p>
                 </div>
                 <button
@@ -649,7 +655,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                         className="w-full px-3 py-2 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg"
                       />
                     </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                       <div>
                         <label className="block text-[11px] text-[#727B78] mb-1">
                           Answer (Hindi — Optional)
@@ -682,10 +688,26 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                           className="w-full px-3 py-2 text-xs bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg"
                         />
                       </div>
+                      <div>
+                        <label className="block text-[11px] text-[#727B78] mb-1">
+                          Answer (Marathi — Optional)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={faq.answerMr || ''}
+                          placeholder="Optional Devanagari Marathi answer"
+                          onChange={(e) => {
+                            const next = [...draft.faqs];
+                            next[idx] = { ...faq, answerMr: e.target.value };
+                            setDraft({ ...draft, faqs: next });
+                          }}
+                          className="w-full px-3 py-2 text-xs bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg"
+                        />
+                      </div>
                     </div>
                     <div>
                       <label className="block text-[11px] text-[#727B78] mb-1">
-                        Trigger Keywords (comma-separated, include Hindi/Hinglish terms)
+                        Trigger Keywords (comma-separated, include Hindi/Hinglish/Marathi terms)
                       </label>
                       <input
                         type="text"
@@ -980,7 +1002,7 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                               </div>
                             )}
 
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5">
                               <div>
                                 <label className="block text-[11px] text-[#727B78] mb-1">
                                   Prompt (English)
@@ -1026,6 +1048,24 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                                     const nextTypes = [...draft.requestTypes];
                                     const nextFields = [...rt.fields];
                                     nextFields[fIdx] = { ...field, promptHinglish: e.target.value };
+                                    nextTypes[rtIdx] = { ...rt, fields: nextFields };
+                                    setDraft({ ...draft, requestTypes: nextTypes });
+                                  }}
+                                  className="w-full px-2.5 py-1.5 text-xs bg-[#FAF8F4] border border-[#E6E1D6] rounded-md"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-[#727B78] mb-1">
+                                  Prompt (Marathi)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={field.promptMr || ''}
+                                  placeholder="Optional Devanagari Marathi prompt"
+                                  onChange={(e) => {
+                                    const nextTypes = [...draft.requestTypes];
+                                    const nextFields = [...rt.fields];
+                                    nextFields[fIdx] = { ...field, promptMr: e.target.value };
                                     nextTypes[rtIdx] = { ...rt, fields: nextFields };
                                     setDraft({ ...draft, requestTypes: nextTypes });
                                   }}
@@ -1212,6 +1252,25 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
                           escalationRules: {
                             ...draft.escalationRules,
                             escalationMessageHinglish: e.target.value,
+                          },
+                        })
+                      }
+                      className="w-full px-3 py-2 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#161B1A] mb-1">
+                      Escalation Response (Marathi)
+                    </label>
+                    <input
+                      type="text"
+                      value={draft.escalationRules.escalationMessageMr || ''}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          escalationRules: {
+                            ...draft.escalationRules,
+                            escalationMessageMr: e.target.value,
                           },
                         })
                       }

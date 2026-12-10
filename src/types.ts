@@ -1,6 +1,13 @@
-export type SupportedLanguage = 'en' | 'hi' | 'hinglish';
+export type SupportedLanguage = 'en' | 'hi' | 'hinglish' | 'mr';
 
-export type FieldType = 'text' | 'phone' | 'date' | 'time' | 'select';
+export type FieldType = 'text' | 'phone' | 'date' | 'time' | 'select' | 'address';
+
+export type FieldLifecycleStatus =
+  | 'missing'
+  | 'proposed'
+  | 'validated'
+  | 'confirmed'
+  | 'committed';
 
 export interface OperatingHour {
   day: string;
@@ -24,6 +31,7 @@ export interface FaqItem {
   answer: string;
   answerHi?: string;
   answerHinglish?: string;
+  answerMr?: string;
   keywords: string[];
 }
 
@@ -37,6 +45,7 @@ export interface RequestFieldConfig {
   promptEn: string;
   promptHi: string;
   promptHinglish: string;
+  promptMr?: string;
 }
 
 export interface RequestTypeConfig {
@@ -57,6 +66,7 @@ export interface EscalationRulesConfig {
   escalationMessageEn: string;
   escalationMessageHi: string;
   escalationMessageHinglish: string;
+  escalationMessageMr?: string;
 }
 
 export interface BusinessConfig {
@@ -94,6 +104,7 @@ export interface ChatMessage {
     requestId?: string;
     escalationReason?: string;
     serviceName?: string;
+    candidateServices?: string[];
   };
 }
 
@@ -104,7 +115,9 @@ export interface ConversationSession {
   state: ConversationWorkflowState;
   activeRequestTypeId: string | null;
   collectedData: Record<string, string>;
+  fieldStates?: Record<string, FieldLifecycleStatus>;
   pendingFieldKey: string | null;
+  pendingAddressDetailKey?: string | null;
   askedOptionalKeys: string[];
   messages: ChatMessage[];
   linkedRequestId: string | null;
@@ -169,7 +182,7 @@ export interface VoiceSynthesizeResponse {
   audioBase64: string;
   mimeType: string;
   language: SupportedLanguage;
-  targetLanguageCode: 'en-IN' | 'hi-IN';
+  targetLanguageCode: 'en-IN' | 'hi-IN' | 'mr-IN';
   speaker: string;
   model: string;
 }

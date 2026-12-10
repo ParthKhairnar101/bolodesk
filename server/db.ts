@@ -5,6 +5,7 @@ import type {
   BusinessConfig,
   ConversationSession,
   ServiceRequestRecord,
+  SupportedLanguage,
 } from './types.ts';
 
 let dbInstance: Database.Database | null = null;
@@ -56,7 +57,9 @@ export function getDb(): Database.Database {
       state TEXT NOT NULL,
       active_request_type_id TEXT,
       collected_data_json TEXT NOT NULL,
+      field_states_json TEXT NOT NULL DEFAULT '{}',
       pending_field_key TEXT,
+      pending_address_detail_key TEXT,
       asked_optional_keys_json TEXT NOT NULL DEFAULT '[]',
       messages_json TEXT NOT NULL,
       linked_request_id TEXT,
@@ -85,12 +88,29 @@ export function getDb(): Database.Database {
       FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS app_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_requests_business_status
       ON service_requests (business_id, status, updated_at DESC);
 
     CREATE INDEX IF NOT EXISTS idx_conversations_business
       ON conversations (business_id, updated_at DESC);
   `);
+
+  // Non-destructive column additions for pre-existing SQLite databases
+  const convCols = db
+    .prepare('PRAGMA table_info(conversations)')
+    .all() as Array<{ name: string }>;
+  const convColNames = new Set(convCols.map((c) => c.name));
+  if (!convColNames.has('field_states_json')) {
+    db.exec(`ALTER TABLE conversations ADD COLUMN field_states_json TEXT NOT NULL DEFAULT '{}'`);
+  }
+  if (!convColNames.has('pending_address_detail_key')) {
+    db.exec(`ALTER TABLE conversations ADD COLUMN pending_address_detail_key TEXT`);
+  }
 
   dbInstance = db;
   seedInitialDataIfEmpty(db);
@@ -109,7 +129,7 @@ export function createSampleBusinessConfig(): BusinessConfig {
       'Trusted family dental clinic in Indiranagar offering preventive check-ups, painless root canal care, scaling, and digital dental X-rays with evening and Saturday appointments.',
     address: '100 Feet Road, HAL 2nd Stage, Indiranagar, Bengaluru 560038',
     phone: '+91 80 4123 7890',
-    supportedLanguages: ['en', 'hi', 'hinglish'],
+    supportedLanguages: ['en', 'hi', 'hinglish', 'mr'],
     operatingHours: [
       { day: 'Monday', open: '09:30', close: '20:00', closed: false },
       { day: 'Tuesday', open: '09:30', close: '20:00', closed: false },
@@ -163,6 +183,8 @@ export function createSampleBusinessConfig(): BusinessConfig {
           'सामान्य डेंटल कंसल्टेशन शुल्क 400 रुपये है, जिसमें पूरी मौखिक जाँच और उपचार का अनुमान शामिल है। आवश्यकता पड़ने पर डिजिटल एक्स-रे का शुल्क 350 रुपये है।',
         answerHinglish:
           'General dental consultation fee Rs. 400 hai, jisme full oral check-up aur treatment estimate shamil hai. Agar digital X-ray ki zaroorat ho toh woh Rs. 350 ka hota hai.',
+        answerMr:
+          'सामान्य डेंटल तपासणी (कन्सल्टेशन) शुल्क ४०० रुपये आहे, ज्यामध्ये संपूर्ण मौखिक तपासणी आणि उपचाराचा अंदाज समाविष्ट आहे. गरज असल्यास डिजिटल एक्स-रेचे शुल्क ३५० रुपये आहे.',
         keywords: [
           'fee',
           'fees',
@@ -181,6 +203,10 @@ export function createSampleBusinessConfig(): BusinessConfig {
           'कितनी',
           'कंसल्टेशन',
           'डॉक्टर फीस',
+          'फी',
+          'तपासणी',
+          'खर्च',
+          'किती',
         ],
       },
       {
@@ -192,7 +218,9 @@ export function createSampleBusinessConfig(): BusinessConfig {
           'हम पहले से अपॉइंटमेंट स्लॉट बुक करने की सलाह देते हैं ताकि आपको इंतज़ार न करना पड़े, खासकर शाम के समय। निर्धारित विज़िट के बीच वॉक-इन मरीज़ों को भी देखा जाता है।',
         answerHinglish:
           'Hum recommend karte hain ki aap pehle se slot book kar lein taaki aapko wait na karna pade, khaaskar shaam ko. Scheduled visits ke beech mein walk-in patients ko bhi dekha jata hai.',
-        keywords: ['walk-in', 'walkin', 'appointment', 'bina', 'wait', 'direct', 'aa sakte'],
+        answerMr:
+          'आम्ही विशेषतः संध्याकाळच्या वेळेत वाट पाहू नये म्हणून आधीच अपॉइंटमेंट स्लॉट बुक करण्याचा सल्ला देतो. नियोजित भेटींच्या दरम्यान वॉक-इन रुग्णांनाही तपासले जाते.',
+        keywords: ['walk-in', 'walkin', 'appointment', 'bina', 'wait', 'direct', 'aa sakte', 'वॉक-इन', 'थेट'],
       },
       {
         id: 'faq_payment',
@@ -203,7 +231,9 @@ export function createSampleBusinessConfig(): BusinessConfig {
           'हम फ्रंट डेस्क पर UPI (Google Pay, PhonePe, Paytm), डेबिट/क्रेडिट कार्ड और नकद भुगतान स्वीकार करते हैं। बीमा क्लेम के लिए विस्तृत रसीद दी जाती है।',
         answerHinglish:
           'Hum front desk par UPI (Google Pay, PhonePe, Paytm), debit/credit card aur cash accept karte hain. Insurance claim ke liye proper bill bhi diya jata hai.',
-        keywords: ['upi', 'gpay', 'phonepe', 'card', 'cash', 'payment', 'pay', 'insurance', 'bill'],
+        answerMr:
+          'आम्ही फ्रंट डेस्कवर UPI (Google Pay, PhonePe, Paytm), डेबिट/क्रेडिट कार्ड आणि रोख रक्कम स्वीकारतो. विमा क्लेमसाठी सविस्तर बिल दिले जाते.',
+        keywords: ['upi', 'gpay', 'phonepe', 'card', 'cash', 'payment', 'pay', 'insurance', 'bill', 'पैसे', 'पेमेंट'],
       },
       {
         id: 'faq_parking',
@@ -214,7 +244,9 @@ export function createSampleBusinessConfig(): BusinessConfig {
           'जी हाँ, क्लिनिक के प्रवेश द्वार के ठीक बाहर दोपहिया वाहन पार्किंग उपलब्ध है, और 12th Main Road पर पेड स्ट्रीट पार्किंग मिल जाती है।',
         answerHinglish:
           'Haan, clinic ke gate ke bilkul bahar two-wheeler parking available hai, aur 12th Main Road par paid street parking mil jati hai.',
-        keywords: ['parking', 'car', 'bike', 'scooter', 'address', 'location', 'kahan', 'kidhar'],
+        answerMr:
+          'होय, क्लिनिकच्या प्रवेशद्वाराजवळ दुचाकी पार्किंग उपलब्ध आहे आणि १२थ मेन रोडवर पेड स्ट्रीट पार्किंग मिळते.',
+        keywords: ['parking', 'car', 'bike', 'scooter', 'address', 'location', 'kahan', 'kidhar', 'पार्किंग', 'पत्ता', 'कुठे'],
       },
     ],
     requestTypes: [
@@ -247,6 +279,7 @@ export function createSampleBusinessConfig(): BusinessConfig {
             promptEn: 'Could you please share the patient’s full name?',
             promptHi: 'कृपया मरीज़ का पूरा नाम बताएं।',
             promptHinglish: 'Patient ka poora naam bata dijiye please.',
+            promptMr: 'कृपया रुग्णाचे पूर्ण नाव सांगा.',
           },
           {
             key: 'mobile_number',
@@ -258,6 +291,7 @@ export function createSampleBusinessConfig(): BusinessConfig {
             promptEn: 'What 10-digit mobile number should we use for confirmation updates?',
             promptHi: 'पुष्टि संदेश भेजने के लिए कृपया 10 अंकों का मोबाइल नंबर बताएं।',
             promptHinglish: 'Confirmation ke liye apna 10-digit mobile number share kar dijiye.',
+            promptMr: 'पुष्टीच्या माहितीसाठी कृपया १० अंकी मोबाइल नंबर सांगा.',
           },
           {
             key: 'service_name',
@@ -277,6 +311,8 @@ export function createSampleBusinessConfig(): BusinessConfig {
               'आप कौन-सी सेवा बुक करना चाहते हैं? (General Dental Consultation, Teeth Cleaning & Polishing, Root Canal Assessment, या Digital Dental X-Ray)',
             promptHinglish:
               'Aap kaunsi service book karna chahte hain? (General Dental Consultation, Teeth Cleaning & Polishing, Root Canal Assessment, ya Digital Dental X-Ray)',
+            promptMr:
+              'तुम्हाला कोणती सेवा बुक करायची आहे? (General Dental Consultation, Teeth Cleaning & Polishing, Root Canal Assessment, किंवा Digital Dental X-Ray)',
           },
           {
             key: 'preferred_date',
@@ -288,6 +324,7 @@ export function createSampleBusinessConfig(): BusinessConfig {
             promptEn: 'Which date works best for your visit? (e.g., Tomorrow, Monday, or a specific date)',
             promptHi: 'आप किस तारीख को आना पसंद करेंगे? (जैसे कल, सोमवार या कोई तारीख)',
             promptHinglish: 'Kis date ko visit karna convenient rahega? (jaise kal, Monday, ya koi date)',
+            promptMr: 'तुम्हाला कोणत्या तारखेला भेट देणे सोयीचे राहील? (उदा. उद्या, सोमवार किंवा एखादी तारीख)',
           },
           {
             key: 'preferred_slot',
@@ -299,6 +336,7 @@ export function createSampleBusinessConfig(): BusinessConfig {
             promptEn: 'Which time window suits you best: Morning, Afternoon, or Evening?',
             promptHi: 'आपको कौन-सा समय सुविधाजनक रहेगा: सुबह (Morning), दोपहर (Afternoon), या शाम (Evening)?',
             promptHinglish: 'Kaunsa time slot best rahega: Morning, Afternoon, ya Evening?',
+            promptMr: 'तुम्हाला कोणती वेळ सोयीची राहील: सकाळ (Morning), दुपार (Afternoon), की संध्याकाळ (Evening)?',
           },
           {
             key: 'symptoms_notes',
@@ -310,6 +348,7 @@ export function createSampleBusinessConfig(): BusinessConfig {
             promptEn: 'Any specific symptoms, pain, or notes you would like the doctor to know? (You can say "skip" if none.)',
             promptHi: 'क्या कोई विशेष समस्या या नोट डॉक्टर को बताना है? (यदि नहीं, तो "skip" लिखें।)',
             promptHinglish: 'Koi specific problem ya note doctor ko batana hai? (Nahi toh "skip" bol sakte hain.)',
+            promptMr: 'डॉक्टरांना सांगण्यासारखी काही लक्षणे, त्रास किंवा सूचना आहेत का? (नसल्यास "skip" लिहा.)',
           },
           {
             key: 'first_visit',
@@ -321,6 +360,7 @@ export function createSampleBusinessConfig(): BusinessConfig {
             promptEn: 'Is this your first visit to Arogya Care Dental? (Yes / No, or "skip")',
             promptHi: 'क्या आरोग्य केयर डेंटल में यह आपकी पहली विज़िट है? (हाँ / नहीं, या "skip")',
             promptHinglish: 'Kya Arogya Care mein yeh aapki pehli visit hai? (Yes / No, ya "skip")',
+            promptMr: 'आरोग्य केअर डेंटलला तुमची ही पहिली भेट आहे का? (होय / नाही, किंवा "skip")',
           },
         ],
       },
@@ -341,6 +381,10 @@ export function createSampleBusinessConfig(): BusinessConfig {
         'baat karo',
         'doctor se baat',
         'madad',
+        'माणूस',
+        'स्टाफ',
+        'बोलायचे',
+        'कॉल बॅक',
       ],
       autoEscalateUrgentKeywords: [
         'severe pain',
@@ -353,6 +397,10 @@ export function createSampleBusinessConfig(): BusinessConfig {
         'khoon',
         'sujan',
         'urgent',
+        'खूप दुखत',
+        'रक्त',
+        'सूज',
+        'तातडीचे',
       ],
       escalateAfterHours: false,
       callbackSlaText: 'Within 15 minutes during clinic hours (Mon-Sat, 9:30 AM - 8:00 PM)',
@@ -362,6 +410,8 @@ export function createSampleBusinessConfig(): BusinessConfig {
         'मैंने आपकी बात तुरंत हमारे क्लिनिक के फ्रंट-डेस्क स्टाफ को भेज दी है। क्लिनिक के समय में 15 मिनट के भीतर हमारी टीम आपको कॉल करेगी।',
       escalationMessageHinglish:
         'Maine aapka request turant hamare clinic team ko escalate kar diya hai. Clinic hours mein 15 minute ke andar aapko callback mil jayega.',
+      escalationMessageMr:
+        'मी तुमची विनंती लगेच आमच्या क्लिनिकच्या फ्रंट-डेस्क स्टाफकडे पाठवली आहे. क्लिनिकच्या वेळेत १५ मिनिटांत आमची टीम तुम्हाला कॉल करेल.',
     },
     updatedAt: now,
   };
@@ -408,6 +458,10 @@ function migrateSeededArogyaBusinessIfNeeded(db: Database.Database): void {
       nextFaq.answerHinglish = sampleFaq.answerHinglish;
       faqChanged = true;
     }
+    if (!nextFaq.answerMr?.trim() && sampleFaq.answerMr) {
+      nextFaq.answerMr = sampleFaq.answerMr;
+      faqChanged = true;
+    }
 
     // Only append new non-ASCII / Devanagari keywords missing from the seeded FAQ
     const existingKeywords = Array.isArray(nextFaq.keywords) ? nextFaq.keywords : [];
@@ -427,13 +481,73 @@ function migrateSeededArogyaBusinessIfNeeded(db: Database.Database): void {
     return faq;
   });
 
+  // Backfill promptMr on seeded request type fields if missing/empty
+  let updatedRequestTypes = saved.requestTypes;
+  if (Array.isArray(saved.requestTypes)) {
+    const sampleReqMap = new Map(sample.requestTypes.map((rt) => [rt.id, rt]));
+    updatedRequestTypes = saved.requestTypes.map((rt) => {
+      const sampleRt = sampleReqMap.get(rt.id);
+      if (!sampleRt) return rt;
+      const sampleFieldMap = new Map(sampleRt.fields.map((f) => [f.key, f]));
+      let rtChanged = false;
+      const nextFields = rt.fields.map((f) => {
+        const sf = sampleFieldMap.get(f.key);
+        if (sf && !f.promptMr?.trim() && sf.promptMr) {
+          rtChanged = true;
+          return { ...f, promptMr: sf.promptMr };
+        }
+        return f;
+      });
+      if (rtChanged) {
+        changed = true;
+        return { ...rt, fields: nextFields };
+      }
+      return rt;
+    });
+  }
+
+  // Backfill escalationMessageMr if missing/empty
+  let updatedEscalation = saved.escalationRules;
+  if (
+    saved.escalationRules &&
+    !saved.escalationRules.escalationMessageMr?.trim() &&
+    sample.escalationRules.escalationMessageMr
+  ) {
+    updatedEscalation = {
+      ...saved.escalationRules,
+      escalationMessageMr: sample.escalationRules.escalationMessageMr,
+    };
+    changed = true;
+  }
+
+  // Enable Marathi ('mr') once for pre-existing seeded Arogya Dental DBs without overriding later owner choices
+  let updatedLanguages: SupportedLanguage[] = Array.isArray(saved.supportedLanguages)
+    ? [...saved.supportedLanguages]
+    : ['en'];
+  const migrationDone = db
+    .prepare('SELECT id FROM app_migrations WHERE id = ?')
+    .get('marathi_arogya_seed_v1');
+  if (!migrationDone) {
+    if (!updatedLanguages.includes('mr')) {
+      updatedLanguages = [...updatedLanguages, 'mr'];
+      changed = true;
+    }
+    db.prepare('INSERT INTO app_migrations (id, applied_at) VALUES (?, ?)').run(
+      'marathi_arogya_seed_v1',
+      new Date().toISOString()
+    );
+  }
+
   if (!changed) {
     return;
   }
 
   const nextConfig: BusinessConfig = {
     ...saved,
+    supportedLanguages: updatedLanguages,
     faqs: updatedFaqs,
+    requestTypes: updatedRequestTypes,
+    escalationRules: updatedEscalation,
   };
   db.prepare('UPDATE businesses SET config_json = ? WHERE id = ?').run(
     JSON.stringify(nextConfig),
@@ -929,7 +1043,9 @@ export function saveConversation(session: ConversationSession): ConversationSess
         state = ?,
         active_request_type_id = ?,
         collected_data_json = ?,
+        field_states_json = ?,
         pending_field_key = ?,
+        pending_address_detail_key = ?,
         asked_optional_keys_json = ?,
         messages_json = ?,
         linked_request_id = ?,
@@ -940,7 +1056,9 @@ export function saveConversation(session: ConversationSession): ConversationSess
       updated.state,
       updated.activeRequestTypeId,
       JSON.stringify(updated.collectedData),
+      JSON.stringify(updated.fieldStates || {}),
       updated.pendingFieldKey,
+      updated.pendingAddressDetailKey || null,
       JSON.stringify(updated.askedOptionalKeys),
       JSON.stringify(updated.messages),
       updated.linkedRequestId,
@@ -951,9 +1069,9 @@ export function saveConversation(session: ConversationSession): ConversationSess
     db.prepare(
       `INSERT INTO conversations (
         id, business_id, language, state, active_request_type_id,
-        collected_data_json, pending_field_key, asked_optional_keys_json,
-        messages_json, linked_request_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        collected_data_json, field_states_json, pending_field_key, pending_address_detail_key,
+        asked_optional_keys_json, messages_json, linked_request_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       updated.id,
       updated.businessId,
@@ -961,7 +1079,9 @@ export function saveConversation(session: ConversationSession): ConversationSess
       updated.state,
       updated.activeRequestTypeId,
       JSON.stringify(updated.collectedData),
+      JSON.stringify(updated.fieldStates || {}),
       updated.pendingFieldKey,
+      updated.pendingAddressDetailKey || null,
       JSON.stringify(updated.askedOptionalKeys),
       JSON.stringify(updated.messages),
       updated.linkedRequestId,
@@ -1083,7 +1203,9 @@ function mapConversationRow(row: Record<string, string | null>): ConversationSes
     state: (row.state as ConversationSession['state']) || 'idle',
     activeRequestTypeId: row.active_request_type_id || null,
     collectedData: JSON.parse(row.collected_data_json || '{}'),
+    fieldStates: JSON.parse(row.field_states_json || '{}'),
     pendingFieldKey: row.pending_field_key || null,
+    pendingAddressDetailKey: row.pending_address_detail_key || null,
     askedOptionalKeys: JSON.parse(row.asked_optional_keys_json || '[]'),
     messages: JSON.parse(row.messages_json || '[]'),
     linkedRequestId: row.linked_request_id || null,

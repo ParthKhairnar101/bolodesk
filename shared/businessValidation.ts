@@ -7,8 +7,8 @@ import type {
   SupportedLanguage,
 } from '../server/types';
 
-export const VALID_LANGUAGES = new Set<SupportedLanguage>(['en', 'hi', 'hinglish']);
-export const VALID_FIELD_TYPES = new Set<FieldType>(['text', 'phone', 'date', 'time', 'select']);
+export const VALID_LANGUAGES = new Set<SupportedLanguage>(['en', 'hi', 'hinglish', 'mr']);
+export const VALID_FIELD_TYPES = new Set<FieldType>(['text', 'phone', 'date', 'time', 'select', 'address']);
 const TIME_HH_MM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 function isNonEmptyString(val: unknown): val is string {
@@ -207,6 +207,7 @@ export function validateBusinessConfig(
       const promptEn = typeof f.promptEn === 'string' ? f.promptEn.trim() : '';
       const promptHi = typeof f.promptHi === 'string' ? f.promptHi.trim() : '';
       const promptHinglish = typeof f.promptHinglish === 'string' ? f.promptHinglish.trim() : '';
+      const promptMr = typeof f.promptMr === 'string' ? f.promptMr.trim() : '';
 
       if (seenLangs.has('en') && !promptEn) {
         return { ok: false, error: `Field "${fLabel}" in "${rtName}" requires an English prompt.` };
@@ -216,6 +217,9 @@ export function validateBusinessConfig(
       }
       if (seenLangs.has('hinglish') && !promptHinglish) {
         return { ok: false, error: `Field "${fLabel}" in "${rtName}" requires a Hinglish prompt.` };
+      }
+      if (seenLangs.has('mr') && !promptMr) {
+        return { ok: false, error: `Field "${fLabel}" in "${rtName}" requires a Marathi prompt.` };
       }
 
       const rawOptions = normalizeStrArray(f.options);
@@ -249,6 +253,7 @@ export function validateBusinessConfig(
         promptEn,
         promptHi,
         promptHinglish,
+        ...(promptMr ? { promptMr } : {}),
       });
     }
 
@@ -274,6 +279,7 @@ export function validateBusinessConfig(
     escalationMessageEn: 'Our team has been notified and will contact you shortly.',
     escalationMessageHi: 'हमारी टीम को सूचित कर दिया गया है और वे शीघ्र ही आपसे संपर्क करेंगे।',
     escalationMessageHinglish: 'Hamari team ko notify kar diya gaya hai, aapko jaldi callback milega.',
+    escalationMessageMr: 'आमच्या टीमला कळवण्यात आले आहे आणि ते लवकरच तुमच्याशी संपर्क साधतील.',
   };
 
   let sanitizedEscalation: EscalationRulesConfig = defaultEscalation;
@@ -288,6 +294,7 @@ export function validateBusinessConfig(
     const escEn = typeof esc.escalationMessageEn === 'string' ? esc.escalationMessageEn.trim() : '';
     const escHi = typeof esc.escalationMessageHi === 'string' ? esc.escalationMessageHi.trim() : '';
     const escHinglish = typeof esc.escalationMessageHinglish === 'string' ? esc.escalationMessageHinglish.trim() : '';
+    const escMr = typeof esc.escalationMessageMr === 'string' ? esc.escalationMessageMr.trim() : '';
 
     if (seenLangs.has('en') && !escEn) {
       return { ok: false, error: 'English escalation response message is required.' };
@@ -297,6 +304,9 @@ export function validateBusinessConfig(
     }
     if (seenLangs.has('hinglish') && !escHinglish) {
       return { ok: false, error: 'Hinglish escalation response message is required.' };
+    }
+    if (seenLangs.has('mr') && !escMr) {
+      return { ok: false, error: 'Marathi escalation response message is required.' };
     }
 
     sanitizedEscalation = {
@@ -308,6 +318,7 @@ export function validateBusinessConfig(
       escalationMessageEn: escEn || defaultEscalation.escalationMessageEn,
       escalationMessageHi: escHi || defaultEscalation.escalationMessageHi,
       escalationMessageHinglish: escHinglish || defaultEscalation.escalationMessageHinglish,
+      ...(escMr ? { escalationMessageMr: escMr } : seenLangs.has('mr') ? { escalationMessageMr: defaultEscalation.escalationMessageMr } : {}),
     };
   }
 
@@ -338,6 +349,9 @@ export function validateBusinessConfig(
         : {}),
       ...(typeof faq.answerHinglish === 'string' && faq.answerHinglish.trim()
         ? { answerHinglish: faq.answerHinglish.trim() }
+        : {}),
+      ...(typeof faq.answerMr === 'string' && faq.answerMr.trim()
+        ? { answerMr: faq.answerMr.trim() }
         : {}),
       keywords: normalizeStrArray(faq.keywords),
     })),
