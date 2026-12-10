@@ -493,11 +493,18 @@ export function normalizePatientName(rawText: string): string {
     return trimmed;
   }
 
-  // Trim leading/trailing punctuation and whitespace added by speech recognition
+  // Trim leading/trailing punctuation, whitespace, and trailing polite fillers added by speech recognition
   cleaned = cleaned
     .replace(/^[\s,:;\-–—"'‘’“”।.!?]+/u, '')
     .replace(/[\s,:;\-–—"'‘’“”।.!?]+$/u, '')
     .trim();
+
+  if (cleaned) {
+    cleaned = cleaned
+      .replace(/(?:[\s,:;\-–—]+(?:please|kindly|thank\s+you|thanks|कृपया|धन्यवाद))+$/iu, '')
+      .replace(/[\s,:;\-–—"'‘’“”।.!?]+$/u, '')
+      .trim();
+  }
 
   if ((indicTrailingAux || strippedContactClause) && cleaned) {
     cleaned = cleaned
@@ -670,10 +677,41 @@ export function mergeAddressWithDetail(existingLocality: string, detail: string)
   const det = detail.trim().replace(/^,+/, '');
   if (!loc) return det;
   if (!det) return loc;
-  if (normalizeText(det).includes(normalizeText(loc))) {
+
+  const normForCompare = (s: string): string =>
+    normalizeText(s)
+      .replace(/[.,;:/\-()]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const detNorm = normForCompare(det);
+  const locNorm = normForCompare(loc);
+  if (!locNorm || detNorm.includes(locNorm)) {
     return det;
   }
-  return `${det}, ${loc}`;
+
+  const locSegments = loc
+    .split(',')
+    .map((seg) => seg.trim())
+    .filter(Boolean);
+
+  const remainingSegments: string[] = [];
+  const seenSegNorms = new Set<string>();
+  for (const seg of locSegments) {
+    const segNorm = normForCompare(seg);
+    if (!segNorm || seenSegNorms.has(segNorm)) continue;
+    seenSegNorms.add(segNorm);
+    const segPattern = new RegExp(`(?:^|\\s)${escapeRegExp(segNorm)}(?:$|\\s)`, 'i');
+    if (segPattern.test(detNorm)) {
+      continue;
+    }
+    remainingSegments.push(seg);
+  }
+
+  if (remainingSegments.length === 0) {
+    return det;
+  }
+  return `${det}, ${remainingSegments.join(', ')}`;
 }
 
 export function getAddressDetailPrompt(
@@ -706,7 +744,8 @@ export function syncFieldStates(
   collected: Record<string, string>,
   prevStates: Record<string, FieldLifecycleStatus> | undefined,
   pendingAddressDetailKey?: string | null,
-  commitAll = false
+  commitAll = false,
+  correctedKeys?: Set<string>
 ): Record<string, FieldLifecycleStatus> {
   const next: Record<string, FieldLifecycleStatus> = {};
   for (const field of requestType.fields) {
@@ -721,6 +760,10 @@ export function syncFieldStates(
     }
     if (pendingAddressDetailKey === field.key) {
       next[field.key] = 'proposed';
+      continue;
+    }
+    if (correctedKeys?.has(field.key)) {
+      next[field.key] = 'validated';
       continue;
     }
     const prev = prevStates?.[field.key];
@@ -1477,7 +1520,7 @@ function buildInterpreterRetryReply(lang: SupportedLanguage): string {
     return 'Maaf kijiye, abhi aapka message process karne mein problem aayi. Aapki ab tak ki details safe hain—please apni baat clear words mein dobara bhejein.';
   }
   if (lang === 'mr') {
-    return 'माफ करा, सध्या तुमचा संदेश नीट समजू शकलो नाही किंवा सेवेत अडचण आली. तुमची आतापर्यंतची माहिती सुरक्षित आहे—कृपया पुन्हा एकदा स्पष्टपणे सांगा किंवा पाठवा.';
+    return 'माफ करा, सध्या तुमचा संदेश नीट समजू शकले नाही किंवा सेवेत अडचण आली. तुमची आतापर्यंतची माहिती सुरक्षित आहे—कृपया पुन्हा एकदा स्पष्टपणे सांगा किंवा पाठवा.';
   }
   return 'Sorry, I could not process that clearly right now. Your progress so far is preserved—please rephrase or send your message again.';
 }
@@ -1747,11 +1790,10 @@ export function processCustomerMessage(
   const text = rawText.trim();
   const now = new Date().toISOString();
 
-  const detectedLang = detectLanguageFromText(
-    text,
-    session.language,
-    business.supportedLanguages
-  );
+  const detectedLang =
+    options?.explicitAction || options?.explicitRequestTypeId
+      ? session.language
+      : detectLanguageFromText(text, session.language, business.supportedLanguages);
 
   const customerMsg: ChatMessage = {
     id: uid('msg'),
@@ -2421,11 +2463,17 @@ function buildInfoResponseFromInterpretation(
     const res = formatServiceResult(service, lang, interpretation.pricing_query);
     return { reply: res.reply, intent: res.intent, serviceName: res.serviceName };
   }
-  if (faq && (interpretation.intent === 'faq' || interpretation.pricing_query || !service)) {
+  const allowFaqSideReply =
+    interpretation.intent === 'faq' ||
+    interpretation.pricing_query ||
+    !['request_creation', 'confirmation', 'cancellation', 'escalation', 'greeting'].includes(
+      interpretation.intent
+    );
+  if (faq && allowFaqSideReply && (interpretation.intent === 'faq' || interpretation.pricing_query || !service)) {
     const res = formatFaqResult(faq, lang);
     return { reply: res.reply, intent: res.intent };
   }
-  if (service) {
+  if (service && (interpretation.intent === 'service_detail' || interpretation.pricing_query)) {
     const res = formatServiceResult(service, lang, interpretation.pricing_query);
     return { reply: res.reply, intent: res.intent, serviceName: res.serviceName };
   }
@@ -2644,6 +2692,7 @@ export function applySemanticInterpretation(
       // Field corrections during awaiting_confirmation (require explicit correction flag for validated fields)
       if (interpretation.field_updates.length > 0) {
         const merged = { ...workingSession.collectedData };
+        const correctedKeys = new Set<string>();
         let validationErrorMsg: string | null = null;
         let nextPendingAddressDetailKey: string | null = null;
         let didApplyChange = false;
@@ -2658,6 +2707,7 @@ export function applySemanticInterpretation(
           }
           if (upd.skip_requested && !field.required) {
             delete merged[field.key];
+            if (upd.is_correction) correctedKeys.add(field.key);
             didApplyChange = true;
             continue;
           }
@@ -2668,6 +2718,7 @@ export function applySemanticInterpretation(
             continue;
           }
           merged[field.key] = validated.value;
+          if (upd.is_correction) correctedKeys.add(field.key);
           didApplyChange = true;
           if (field.type === 'address' && !hasHouseOrLandmarkDetail(validated.value)) {
             nextPendingAddressDetailKey = field.key;
@@ -2685,7 +2736,7 @@ export function applySemanticInterpretation(
             'collecting_fields',
             {
               collectedData: merged,
-              fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, nextPendingAddressDetailKey, false),
+              fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, nextPendingAddressDetailKey, false, correctedKeys),
               pendingFieldKey: addrField.key,
               pendingAddressDetailKey: nextPendingAddressDetailKey,
             }
@@ -2698,7 +2749,7 @@ export function applySemanticInterpretation(
             'awaiting_confirmation',
             {
               collectedData: merged,
-              fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, null, false),
+              fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, null, false, correctedKeys),
             },
             null,
             'confirm_request'
@@ -2783,6 +2834,7 @@ export function applySemanticInterpretation(
 
       const collected = { ...workingSession.collectedData };
       const askedOptional = [...workingSession.askedOptionalKeys];
+      const correctedKeys = new Set<string>();
       let nextPendingAddressDetailKey: string | null = workingSession.pendingAddressDetailKey || null;
       let fieldValidationError: string | null = null;
       let requiredSkipBlocked: RequestFieldConfig | null = null;
@@ -2837,6 +2889,7 @@ export function applySemanticInterpretation(
               continue;
             }
             collected[field.key] = detailRaw;
+            if (upd.is_correction) correctedKeys.add(field.key);
             updatedAnyField = true;
             if (!hasHouseOrLandmarkDetail(detailRaw)) {
               nextPendingAddressDetailKey = field.key;
@@ -2849,7 +2902,7 @@ export function applySemanticInterpretation(
 
         const validated = validateAndNormalizeInterpretedField(field, upd.proposed_value, upd.evidence_text);
         if (!validated.ok) {
-          if (pendingField?.key === field.key) {
+          if (pendingField?.key === field.key || upd.is_correction || interpretation.field_updates.length === 1) {
             if (validated.errorType === 'phone') fieldValidationError = buildInvalidPhoneMsg(lang);
             else if (validated.errorType === 'select') fieldValidationError = buildInvalidSelectMsg(field.options, lang);
             else fieldValidationError = getFieldPrompt(field, lang);
@@ -2857,6 +2910,7 @@ export function applySemanticInterpretation(
           continue;
         }
         collected[field.key] = validated.value;
+        if (upd.is_correction) correctedKeys.add(field.key);
         updatedAnyField = true;
       }
 
@@ -2892,7 +2946,7 @@ export function applySemanticInterpretation(
           'collecting_fields',
           {
             collectedData: collected,
-            fieldStates: syncFieldStates(activeReq, collected, workingSession.fieldStates, nextPendingAddressDetailKey, false),
+            fieldStates: syncFieldStates(activeReq, collected, workingSession.fieldStates, nextPendingAddressDetailKey, false, correctedKeys),
             pendingFieldKey: pendingField?.key ?? null,
             pendingAddressDetailKey: nextPendingAddressDetailKey,
             askedOptionalKeys: askedOptional,
@@ -2936,7 +2990,7 @@ export function applySemanticInterpretation(
             'collecting_fields',
             {
               collectedData: collected,
-              fieldStates: syncFieldStates(activeReq, collected, workingSession.fieldStates, nextPendingAddressDetailKey, false),
+              fieldStates: syncFieldStates(activeReq, collected, workingSession.fieldStates, nextPendingAddressDetailKey, false, correctedKeys),
               pendingFieldKey: addrField.key,
               pendingAddressDetailKey: nextPendingAddressDetailKey,
               askedOptionalKeys: askedOptional,
@@ -2959,7 +3013,7 @@ export function applySemanticInterpretation(
           'collecting_fields',
           {
             collectedData: collected,
-            fieldStates: syncFieldStates(activeReq, collected, workingSession.fieldStates, null, false),
+            fieldStates: syncFieldStates(activeReq, collected, workingSession.fieldStates, null, false, correctedKeys),
             pendingFieldKey: nextField.key,
             pendingAddressDetailKey: null,
             askedOptionalKeys: askedOptional,
@@ -2976,7 +3030,7 @@ export function applySemanticInterpretation(
         'awaiting_confirmation',
         {
           collectedData: collected,
-          fieldStates: syncFieldStates(activeReq, collected, workingSession.fieldStates, null, false),
+          fieldStates: syncFieldStates(activeReq, collected, workingSession.fieldStates, null, false, correctedKeys),
           pendingFieldKey: null,
           pendingAddressDetailKey: null,
           askedOptionalKeys: askedOptional,

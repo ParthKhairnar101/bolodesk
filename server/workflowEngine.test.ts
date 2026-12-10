@@ -1,15 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSampleBusinessConfig } from './db.ts';
-import type { ConversationSession, ServiceRequestRecord, SupportedLanguage } from './types.ts';
 import {
+  SemanticInterpreterError,
+  validateSemanticInterpretation,
+  type SemanticInterpretation,
+} from './semanticInterpreter.ts';
+import type { BusinessConfig, ConversationSession, ServiceRequestRecord, SupportedLanguage } from './types.ts';
+import {
+  applySemanticInterpretation,
+  buildConfirmationText,
   createInitialGreeting,
   createLanguageSwitchMessage,
   escalateConversationSession,
   extractPhone,
+  formatPhoneDigitsForReadback,
+  hasHouseOrLandmarkDetail,
+  mergeAddressWithDetail,
   normalizeDateAnswer,
   normalizePatientName,
   processCustomerMessage,
+  processCustomerMessageWithInterpreter,
+  syncFieldStates,
 } from './workflowEngine.ts';
 
 function makeSession(language: SupportedLanguage): ConversationSession {
@@ -1006,3 +1018,1162 @@ test('Live-voice 5: Hindi consultation-fee query matches localized FAQ even with
     /General dental consultation fee Rs\. 400 hai/
   );
 });
+
+function makeInterpretation(overrides: Partial<SemanticInterpretation> = {}): SemanticInterpretation {
+  return {
+    intent: 'unclear',
+    detected_language: 'en',
+    matched_faq_id: null,
+    matched_service_id: null,
+    matched_request_type_id: null,
+    pricing_query: false,
+    service_ambiguity: {
+      is_ambiguous: false,
+      candidate_service_ids: [],
+    },
+    field_updates: [],
+    needs_clarification: false,
+    clarification_reason: null,
+    escalation_reason: null,
+    confidence_note: 'test',
+    ...overrides,
+  };
+}
+
+function makeHomeVisitBusiness(): BusinessConfig {
+  const base = createSampleBusinessConfig();
+  return {
+    ...base,
+    requestTypes: [
+      ...base.requestTypes,
+      {
+        id: 'req_home_visit',
+        name: 'Home Dental Visit',
+        description: 'Request a home checkup visit for senior citizens.',
+        keywords: ['home visit', 'house visit', 'address'],
+        confirmationLabel: 'Home Dental Visit',
+        fields: [
+          {
+            key: 'patient_name',
+            label: 'Patient Full Name',
+            type: 'text',
+            required: true,
+            placeholder: 'Full name',
+            options: [],
+            promptEn: 'Could you share the patient name?',
+            promptHi: 'कृपया मरीज़ का नाम बताएं।',
+            promptHinglish: 'Patient ka naam bata dijiye.',
+            promptMr: 'कृपया रुग्णाचे नाव सांगा.',
+          },
+          {
+            key: 'mobile_number',
+            label: 'Mobile Number',
+            type: 'phone',
+            required: true,
+            placeholder: '10-digit mobile number',
+            options: [],
+            promptEn: 'What 10-digit mobile number should we call?',
+            promptHi: 'कृपया 10 अंकों का मोबाइल नंबर बताएं।',
+            promptHinglish: '10-digit mobile number share kar dijiye.',
+            promptMr: 'कृपया १० अंकी मोबाईल नंबर सांगा.',
+          },
+          {
+            key: 'visit_address',
+            label: 'Visit Address',
+            type: 'address',
+            required: true,
+            placeholder: 'Flat/house no, building, locality, landmark',
+            options: [],
+            promptEn: 'Please share the full visit address (flat/house number, building, area, landmark).',
+            promptHi: 'कृपया पूरा पता बताएं (फ्लैट/मकान नंबर, बिल्डिंग, इलाका, लैंडमार्क)।',
+            promptHinglish: 'Please poora address batayein (flat/house number, building, area, landmark).',
+            promptMr: 'कृपया भेटीचा पूर्ण पत्ता सांगा (फ्लॅट/घर क्रमांक, इमारत, परिसर, खूण).',
+          },
+        ],
+      },
+    ],
+  };
+}
+
+test('Semantic 1: Single and multi-field extraction with fillers, phone validation, and service selection', () => {
+  const business = createSampleBusinessConfig();
+  const start = makeSession('en');
+
+  // Single utterance provides request_creation + multiple fields with filler phrases
+  const multiRes = applySemanticInterpretation(
+    start,
+    business,
+    'Actually my name is Priya Nair, please book Teeth Cleaning & Polishing for tomorrow morning, my number is +91 98765 43210',
+    makeInterpretation({
+      intent: 'request_creation',
+      detected_language: 'en',
+      matched_request_type_id: 'req_appointment',
+      matched_service_id: 'srv_scaling',
+      field_updates: [
+        {
+          field_key: 'patient_name',
+          proposed_value: 'Actually my name is Priya Nair, please',
+          evidence_text: 'Actually my name is Priya Nair',
+          is_correction: false,
+          skip_requested: false,
+        },
+        {
+          field_key: 'mobile_number',
+          proposed_value: '+91 98765 43210',
+          evidence_text: 'my number is +91 98765 43210',
+          is_correction: false,
+          skip_requested: false,
+        },
+        {
+          field_key: 'service_name',
+          proposed_value: 'Teeth Cleaning & Polishing',
+          evidence_text: 'Teeth Cleaning & Polishing',
+          is_correction: false,
+          skip_requested: false,
+        },
+        {
+          field_key: 'preferred_date',
+          proposed_value: 'for tomorrow',
+          evidence_text: 'for tomorrow',
+          is_correction: false,
+          skip_requested: false,
+        },
+        {
+          field_key: 'preferred_slot',
+          proposed_value: 'morning',
+          evidence_text: 'morning',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+
+  assert.equal(multiRes.createdOrUpdatedRequest, null);
+  assert.equal(multiRes.session.state, 'collecting_fields');
+  assert.equal(multiRes.session.activeRequestTypeId, 'req_appointment');
+  assert.equal(multiRes.session.collectedData.patient_name, 'Priya Nair');
+  assert.equal(multiRes.session.collectedData.mobile_number, '9876543210');
+  assert.equal(multiRes.session.collectedData.service_name, 'Teeth Cleaning & Polishing');
+  assert.equal(multiRes.session.collectedData.preferred_date, 'Tomorrow');
+  assert.equal(multiRes.session.collectedData.preferred_slot, 'Morning (9:30 AM - 1:00 PM)');
+  assert.equal(multiRes.session.pendingFieldKey, 'symptoms_notes');
+  assert.equal(multiRes.session.fieldStates?.patient_name, 'validated');
+  assert.equal(multiRes.session.fieldStates?.mobile_number, 'validated');
+  assert.equal(multiRes.session.fieldStates?.service_name, 'validated');
+  assert.equal(multiRes.session.fieldStates?.symptoms_notes, 'missing');
+
+  // Invalid phone value during collection is rejected and triggers phone validation prompt
+  const phoneStart = makeSessionAtField('en', 'mobile_number', { patient_name: 'Priya Nair' });
+  const badPhoneRes = applySemanticInterpretation(
+    phoneStart,
+    business,
+    'My number is 98765432',
+    makeInterpretation({
+      intent: 'provide_fields',
+      detected_language: 'en',
+      field_updates: [
+        {
+          field_key: 'mobile_number',
+          proposed_value: '98765432',
+          evidence_text: '98765432',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(badPhoneRes.session.collectedData.mobile_number, undefined);
+  assert.equal(badPhoneRes.session.pendingFieldKey, 'mobile_number');
+  assert.equal(badPhoneRes.session.fieldStates?.mobile_number, 'missing');
+  assert.match(
+    badPhoneRes.session.messages[badPhoneRes.session.messages.length - 1]?.content || '',
+    /valid 10-digit mobile number/i
+  );
+
+  // Invalid select option triggers select validation prompt
+  const slotStart = makeSessionAtField('en', 'preferred_slot', {
+    patient_name: 'Priya Nair',
+    mobile_number: '9876543210',
+    service_name: 'Teeth Cleaning & Polishing',
+    preferred_date: 'Tomorrow',
+  });
+  const badSlotRes = applySemanticInterpretation(
+    slotStart,
+    business,
+    'Midnight works',
+    makeInterpretation({
+      intent: 'provide_fields',
+      detected_language: 'en',
+      field_updates: [
+        {
+          field_key: 'preferred_slot',
+          proposed_value: 'Midnight',
+          evidence_text: 'Midnight',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(badSlotRes.session.collectedData.preferred_slot, undefined);
+  assert.match(
+    badSlotRes.session.messages[badSlotRes.session.messages.length - 1]?.content || '',
+    /available options/i
+  );
+});
+
+test('Semantic 2: Schema validator rejects unknown IDs/field keys, and application safely ignores non-configured IDs/keys', () => {
+  const business = createSampleBusinessConfig();
+  const session = makeSession('en');
+
+  // validateSemanticInterpretation throws INVALID_OUTPUT on unknown FAQ, service, requestType, candidate service, and field_key
+  assert.throws(
+    () =>
+      validateSemanticInterpretation(
+        makeInterpretation({ intent: 'faq', matched_faq_id: 'faq_invented' }),
+        business,
+        session
+      ),
+    (err: unknown) => err instanceof SemanticInterpreterError && err.code === 'INVALID_OUTPUT'
+  );
+  assert.throws(
+    () =>
+      validateSemanticInterpretation(
+        makeInterpretation({ intent: 'service_detail', matched_service_id: 'srv_invented' }),
+        business,
+        session
+      ),
+    (err: unknown) => err instanceof SemanticInterpreterError && err.code === 'INVALID_OUTPUT'
+  );
+  assert.throws(
+    () =>
+      validateSemanticInterpretation(
+        makeInterpretation({ intent: 'request_creation', matched_request_type_id: 'req_invented' }),
+        business,
+        session
+      ),
+    (err: unknown) => err instanceof SemanticInterpreterError && err.code === 'INVALID_OUTPUT'
+  );
+  assert.throws(
+    () =>
+      validateSemanticInterpretation(
+        makeInterpretation({
+          intent: 'clarification_needed',
+          service_ambiguity: { is_ambiguous: true, candidate_service_ids: ['srv_consultation', 'srv_ghost'] },
+        }),
+        business,
+        session
+      ),
+    (err: unknown) => err instanceof SemanticInterpreterError && err.code === 'INVALID_OUTPUT'
+  );
+  assert.throws(
+    () =>
+      validateSemanticInterpretation(
+        makeInterpretation({
+          intent: 'provide_fields',
+          matched_request_type_id: 'req_appointment',
+          field_updates: [
+            {
+              field_key: 'invented_key',
+              proposed_value: 'abc',
+              evidence_text: 'abc',
+              is_correction: false,
+              skip_requested: false,
+            },
+          ],
+        }),
+        business,
+        session
+      ),
+    (err: unknown) => err instanceof SemanticInterpreterError && err.code === 'INVALID_OUTPUT'
+  );
+
+  // Defense-in-depth in applySemanticInterpretation: even if unknown IDs/keys reach applySemanticInterpretation, nothing is invented or stored
+  const collecting = makeSessionAtField('en', 'mobile_number', { patient_name: 'Priya Nair' });
+  const defensive = applySemanticInterpretation(
+    collecting,
+    business,
+    'Unknown test',
+    makeInterpretation({
+      intent: 'provide_fields',
+      matched_faq_id: 'faq_invented',
+      matched_service_id: 'srv_invented',
+      field_updates: [
+        {
+          field_key: 'invented_key',
+          proposed_value: 'secret',
+          evidence_text: 'secret',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(defensive.session.collectedData.invented_key, undefined);
+  assert.equal(defensive.session.pendingFieldKey, 'mobile_number');
+});
+
+test('Semantic 3: Field lifecycle (missing -> proposed -> validated -> confirmed -> committed), preservation vs correction, and explicit confirmation gate', () => {
+  const business = makeHomeVisitBusiness();
+  const homeReq = business.requestTypes.find((r) => r.id === 'req_home_visit')!;
+
+  // Start with missing states
+  let session: ConversationSession = {
+    ...makeSession('en'),
+    state: 'collecting_fields',
+    activeRequestTypeId: 'req_home_visit',
+    pendingFieldKey: 'patient_name',
+    fieldStates: syncFieldStates(homeReq, {}, undefined, null, false),
+  };
+  assert.deepEqual(session.fieldStates, {
+    patient_name: 'missing',
+    mobile_number: 'missing',
+    visit_address: 'missing',
+  });
+
+  // Provide name + phone + locality-only address -> name/phone validated, address proposed
+  let res = applySemanticInterpretation(
+    session,
+    business,
+    'Priya Nair, 9876543210, Kothrud, Pune',
+    makeInterpretation({
+      intent: 'provide_fields',
+      field_updates: [
+        { field_key: 'patient_name', proposed_value: 'Priya Nair', evidence_text: 'Priya Nair', is_correction: false, skip_requested: false },
+        { field_key: 'mobile_number', proposed_value: '9876543210', evidence_text: '9876543210', is_correction: false, skip_requested: false },
+        { field_key: 'visit_address', proposed_value: 'Kothrud, Pune', evidence_text: 'Kothrud, Pune', is_correction: false, skip_requested: false },
+      ],
+    }),
+    nextReqId
+  );
+  session = res.session;
+  assert.equal(res.createdOrUpdatedRequest, null);
+  assert.equal(session.state, 'collecting_fields');
+  assert.equal(session.pendingAddressDetailKey, 'visit_address');
+  assert.equal(session.fieldStates?.patient_name, 'validated');
+  assert.equal(session.fieldStates?.mobile_number, 'validated');
+  assert.equal(session.fieldStates?.visit_address, 'proposed');
+
+  // Complete address detail -> all validated, moves to awaiting_confirmation (NOT committed yet)
+  res = applySemanticInterpretation(
+    session,
+    business,
+    'Flat 402, Lotus Apt, Kothrud',
+    makeInterpretation({
+      intent: 'provide_fields',
+      field_updates: [
+        {
+          field_key: 'visit_address',
+          proposed_value: 'Flat 402, Lotus Apt, Kothrud',
+          evidence_text: 'Flat 402, Lotus Apt, Kothrud',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  session = res.session;
+  assert.equal(res.createdOrUpdatedRequest, null);
+  assert.equal(session.state, 'awaiting_confirmation');
+  assert.equal(session.fieldStates?.visit_address, 'validated');
+  assert.equal(session.collectedData.visit_address, 'Flat 402, Lotus Apt, Kothrud, Pune');
+
+  // Simulate customer having confirmed fields before a correction turn ('confirmed' -> 'validated' on corrected field)
+  session = {
+    ...session,
+    fieldStates: {
+      patient_name: 'confirmed',
+      mobile_number: 'confirmed',
+      visit_address: 'confirmed',
+    },
+  };
+
+  // Non-correction (is_correction: false) must preserve confirmed/validated values
+  const nonCorr = applySemanticInterpretation(
+    session,
+    business,
+    'Actually maybe someone else named Fake Name',
+    makeInterpretation({
+      intent: 'provide_fields',
+      field_updates: [
+        {
+          field_key: 'patient_name',
+          proposed_value: 'Fake Name',
+          evidence_text: 'Fake Name',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(nonCorr.createdOrUpdatedRequest, null);
+  assert.equal(nonCorr.session.collectedData.patient_name, 'Priya Nair');
+  assert.equal(nonCorr.session.fieldStates?.patient_name, 'confirmed');
+
+  // Explicit correction (is_correction: true) updates value and resets 'confirmed' -> 'validated'
+  const corrRes = applySemanticInterpretation(
+    session,
+    business,
+    'Change my phone number to 9123456789',
+    makeInterpretation({
+      intent: 'field_correction',
+      field_updates: [
+        {
+          field_key: 'mobile_number',
+          proposed_value: '9123456789',
+          evidence_text: '9123456789',
+          is_correction: true,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  session = corrRes.session;
+  assert.equal(corrRes.createdOrUpdatedRequest, null);
+  assert.equal(session.state, 'awaiting_confirmation');
+  assert.equal(session.collectedData.mobile_number, '9123456789');
+  assert.equal(session.fieldStates?.mobile_number, 'validated');
+  assert.equal(session.fieldStates?.patient_name, 'confirmed');
+  const confirmPrompt = session.messages[session.messages.length - 1]?.content || '';
+  assert.match(confirmPrompt, /9 1 2 3 4 5 6 7 8 9/);
+
+  // Explicit final confirmation transitions all fieldStates -> 'committed' and persists ServiceRequestRecord
+  const finalRes = applySemanticInterpretation(
+    session,
+    business,
+    'Yes, submit it',
+    makeInterpretation({ intent: 'confirmation' }),
+    nextReqId
+  );
+  assert.equal(finalRes.session.state, 'submitted');
+  assert.ok(finalRes.createdOrUpdatedRequest);
+  assert.equal(finalRes.createdOrUpdatedRequest.customerPhone, '9123456789');
+  assert.deepEqual(finalRes.session.fieldStates, {
+    patient_name: 'committed',
+    mobile_number: 'committed',
+    visit_address: 'committed',
+  });
+});
+
+test('Semantic 4: Ambiguous services, generic vs specific pricing, side FAQ mid-request, service switching, cancel, and escalation', () => {
+  const business = createSampleBusinessConfig();
+
+  // Ambiguous service in idle state returns candidateServices metadata
+  const idleAmb = applySemanticInterpretation(
+    makeSession('en'),
+    business,
+    'Do you do checkup or root canal?',
+    makeInterpretation({
+      intent: 'clarification_needed',
+      service_ambiguity: {
+        is_ambiguous: true,
+        candidate_service_ids: ['srv_consultation', 'srv_root_canal'],
+      },
+      needs_clarification: true,
+    }),
+    nextReqId
+  );
+  const idleAmbMsg = idleAmb.session.messages[idleAmb.session.messages.length - 1];
+  assert.equal(idleAmbMsg?.metadata?.intent, 'clarification_needed');
+  assert.deepEqual(idleAmbMsg?.metadata?.candidateServices, [
+    'General Dental Consultation',
+    'Root Canal Assessment',
+  ]);
+
+  // Ambiguous pricing mid-collection preserves collectedData and re-prompts pending field
+  const collectingSession = makeSessionAtField('en', 'preferred_date', {
+    patient_name: 'Rohan Sharma',
+    mobile_number: '9876543210',
+    service_name: 'General Dental Consultation',
+  });
+  const midAmb = applySemanticInterpretation(
+    collectingSession,
+    business,
+    'Wait, how much is root canal or X-ray?',
+    makeInterpretation({
+      intent: 'clarification_needed',
+      pricing_query: true,
+      service_ambiguity: {
+        is_ambiguous: true,
+        candidate_service_ids: ['srv_root_canal', 'srv_xray'],
+      },
+      needs_clarification: true,
+    }),
+    nextReqId
+  );
+  assert.equal(midAmb.session.state, 'collecting_fields');
+  assert.equal(midAmb.session.pendingFieldKey, 'preferred_date');
+  assert.deepEqual(midAmb.session.collectedData, collectingSession.collectedData);
+  const midAmbMsg = midAmb.session.messages[midAmb.session.messages.length - 1];
+  assert.deepEqual(midAmbMsg?.metadata?.candidateServices, [
+    'Root Canal Assessment',
+    'Digital Dental X-Ray (RVG)',
+  ]);
+  assert.match(midAmbMsg?.content || '', /Rs\. 4,500 onwards/);
+
+  // Generic pricing question without identified service asks for clarification instead of guessing Rs. 400
+  const genericPrice = applySemanticInterpretation(
+    makeSession('en'),
+    business,
+    'How much does it cost?',
+    makeInterpretation({
+      intent: 'clarification_needed',
+      pricing_query: true,
+      matched_service_id: null,
+      matched_faq_id: null,
+      needs_clarification: true,
+    }),
+    nextReqId
+  );
+  const genericPriceReply = genericPrice.session.messages[genericPrice.session.messages.length - 1]?.content || '';
+  assert.match(genericPriceReply, /which service you would like pricing for/i);
+  assert.doesNotMatch(genericPriceReply, /Rs\. 400/);
+
+  // Service-specific pricing (Root Canal vs General Consultation)
+  const rctPrice = applySemanticInterpretation(
+    makeSession('en'),
+    business,
+    'Root canal assessment charges?',
+    makeInterpretation({
+      intent: 'service_detail',
+      pricing_query: true,
+      matched_service_id: 'srv_root_canal',
+      matched_faq_id: 'faq_fee', // Even if FAQ ID was also present, pricing_query + service takes precedence
+    }),
+    nextReqId
+  );
+  const rctReply = rctPrice.session.messages[rctPrice.session.messages.length - 1]?.content || '';
+  assert.match(rctReply, /Root Canal Assessment.*Rs\. 4,500 onwards/);
+  assert.doesNotMatch(rctReply, /Rs\. 400/);
+
+  const consultFaq = applySemanticInterpretation(
+    makeSession('en'),
+    business,
+    'What is the general consultation fee?',
+    makeInterpretation({
+      intent: 'faq',
+      pricing_query: true,
+      matched_faq_id: 'faq_fee',
+      matched_service_id: null,
+    }),
+    nextReqId
+  );
+  assert.match(consultFaq.session.messages[consultFaq.session.messages.length - 1]?.content || '', /Rs\. 400/);
+
+  // Side FAQ mid-collection preserves pendingFieldKey and collectedData
+  const sideFaq = applySemanticInterpretation(
+    collectingSession,
+    business,
+    'By the way, is parking available?',
+    makeInterpretation({
+      intent: 'faq',
+      matched_faq_id: 'faq_parking',
+    }),
+    nextReqId
+  );
+  assert.equal(sideFaq.session.state, 'collecting_fields');
+  assert.equal(sideFaq.session.pendingFieldKey, 'preferred_date');
+  assert.deepEqual(sideFaq.session.collectedData, collectingSession.collectedData);
+  const sideFaqContent = sideFaq.session.messages[sideFaq.session.messages.length - 1]?.content || '';
+  assert.match(sideFaqContent, /two-wheeler parking/i);
+  assert.match(sideFaqContent, /Which date works best/i);
+
+  // Customer changing requested service mid-collection does NOT emit "Would you like to submit a request for this service?"
+  const switchService = applySemanticInterpretation(
+    collectingSession,
+    business,
+    'Actually change the service to Root Canal Assessment',
+    makeInterpretation({
+      intent: 'field_correction',
+      matched_service_id: 'srv_root_canal',
+      field_updates: [
+        {
+          field_key: 'service_name',
+          proposed_value: 'Root Canal Assessment',
+          evidence_text: 'Root Canal Assessment',
+          is_correction: true,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(switchService.session.collectedData.service_name, 'Root Canal Assessment');
+  assert.equal(switchService.session.pendingFieldKey, 'preferred_date');
+  assert.doesNotMatch(
+    switchService.session.messages[switchService.session.messages.length - 1]?.content || '',
+    /Would you like to submit a request/i
+  );
+
+  // Cancellation clears active draft
+  const cancelled = applySemanticInterpretation(
+    collectingSession,
+    business,
+    'Cancel my request',
+    makeInterpretation({ intent: 'cancellation' }),
+    nextReqId
+  );
+  assert.equal(cancelled.session.state, 'idle');
+  assert.equal(cancelled.session.activeRequestTypeId, null);
+  assert.deepEqual(cancelled.session.collectedData, {});
+
+  // Semantic escalation creates escalated request
+  const escalated = applySemanticInterpretation(
+    collectingSession,
+    business,
+    'Let me talk to a real person',
+    makeInterpretation({
+      intent: 'escalation',
+      escalation_reason: 'Customer requested human staff',
+    }),
+    nextReqId
+  );
+  assert.equal(escalated.session.state, 'escalated');
+  assert.equal(escalated.createdOrUpdatedRequest?.status, 'escalated');
+  assert.equal(escalated.createdOrUpdatedRequest?.customerName, 'Rohan Sharma');
+});
+
+test('Semantic 5: Interpreter failures (UPSTREAM_ERROR, TIMEOUT, INVALID_OUTPUT) return interpretation_retry and keep session state intact', async () => {
+  const business = createSampleBusinessConfig();
+  const baseSession: ConversationSession = {
+    ...makeSessionAtField('en', 'visit_address', {
+      patient_name: 'Meera Iyer',
+      mobile_number: '9876543210',
+      visit_address: 'Kothrud, Pune',
+    }),
+    activeRequestTypeId: 'req_home_visit',
+    pendingAddressDetailKey: 'visit_address',
+    fieldStates: {
+      patient_name: 'validated',
+      mobile_number: 'validated',
+      visit_address: 'proposed',
+    },
+  };
+
+  for (const [code, msg] of [
+    ['UPSTREAM_ERROR', 'HTTP 500 from Sarvam'],
+    ['TIMEOUT', 'Timed out'],
+    ['INVALID_OUTPUT', 'Malformed JSON'],
+  ] as const) {
+    const res = await processCustomerMessageWithInterpreter(
+      baseSession,
+      business,
+      'Flat 402 near Karve Statue',
+      nextReqId,
+      {
+        interpreter: async () => {
+          throw new SemanticInterpreterError(msg, code, code === 'TIMEOUT' ? 504 : 502);
+        },
+      }
+    );
+
+    assert.equal(res.createdOrUpdatedRequest, null);
+    assert.equal(res.session.state, 'collecting_fields');
+    assert.equal(res.session.activeRequestTypeId, 'req_home_visit');
+    assert.equal(res.session.pendingFieldKey, 'visit_address');
+    assert.equal(res.session.pendingAddressDetailKey, 'visit_address');
+    assert.deepEqual(res.session.collectedData, baseSession.collectedData);
+    assert.deepEqual(res.session.fieldStates, baseSession.fieldStates);
+
+    const lastMsg = res.session.messages[res.session.messages.length - 1];
+    assert.equal(lastMsg?.metadata?.intent, 'interpretation_retry');
+    assert.equal(lastMsg?.metadata?.escalationReason, code);
+    assert.match(lastMsg?.content || '', /progress so far is preserved/i);
+  }
+});
+
+test('Address collection: one-utterance full address, partial locality -> proposed -> merged follow-up without duplicates, correction, and non-address isolation', () => {
+  const business = makeHomeVisitBusiness();
+
+  // Direct merge helper checks (avoids duplicating overlapping segments or punctuation variants)
+  assert.equal(
+    mergeAddressWithDetail('Kothrud, Pune', 'Flat 402, Lotus Apt, Kothrud'),
+    'Flat 402, Lotus Apt, Kothrud, Pune'
+  );
+  assert.equal(
+    mergeAddressWithDetail('Indiranagar, Bengaluru', '12th Main, Indiranagar Bengaluru'),
+    '12th Main, Indiranagar Bengaluru'
+  );
+  assert.equal(hasHouseOrLandmarkDetail('Kothrud, Pune'), false);
+  assert.equal(hasHouseOrLandmarkDetail('Flat 402, Lotus Apt, Kothrud, Pune'), true);
+
+  // 1. Address provided completely in one utterance -> validated immediately without pendingAddressDetailKey
+  const completeRes = applySemanticInterpretation(
+    makeSession('en'),
+    business,
+    'Book a home visit for Asha Rao 9876543210 at Flat 12, Green Park Society, Baner, Pune',
+    makeInterpretation({
+      intent: 'request_creation',
+      matched_request_type_id: 'req_home_visit',
+      field_updates: [
+        { field_key: 'patient_name', proposed_value: 'Asha Rao', evidence_text: 'Asha Rao', is_correction: false, skip_requested: false },
+        { field_key: 'mobile_number', proposed_value: '9876543210', evidence_text: '9876543210', is_correction: false, skip_requested: false },
+        { field_key: 'visit_address', proposed_value: 'Flat 12, Green Park Society, Baner, Pune', evidence_text: 'Flat 12, Green Park Society, Baner, Pune', is_correction: false, skip_requested: false },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(completeRes.session.state, 'awaiting_confirmation');
+  assert.equal(completeRes.session.pendingAddressDetailKey, null);
+  assert.equal(completeRes.session.fieldStates?.visit_address, 'validated');
+  assert.equal(
+    completeRes.session.collectedData.visit_address,
+    'Flat 12, Green Park Society, Baner, Pune'
+  );
+
+  // 2. Partial locality only -> proposed + pendingAddressDetailKey -> merged follow-up
+  const partialRes = applySemanticInterpretation(
+    makeSession('en'),
+    business,
+    'Home visit for Asha Rao 9876543210 in Kothrud, Pune',
+    makeInterpretation({
+      intent: 'request_creation',
+      matched_request_type_id: 'req_home_visit',
+      field_updates: [
+        { field_key: 'patient_name', proposed_value: 'Asha Rao', evidence_text: 'Asha Rao', is_correction: false, skip_requested: false },
+        { field_key: 'mobile_number', proposed_value: '9876543210', evidence_text: '9876543210', is_correction: false, skip_requested: false },
+        { field_key: 'visit_address', proposed_value: 'Kothrud, Pune', evidence_text: 'Kothrud, Pune', is_correction: false, skip_requested: false },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(partialRes.session.state, 'collecting_fields');
+  assert.equal(partialRes.session.pendingAddressDetailKey, 'visit_address');
+  assert.equal(partialRes.session.fieldStates?.visit_address, 'proposed');
+  assert.match(
+    partialRes.session.messages[partialRes.session.messages.length - 1]?.content || '',
+    /flat\/house number, building name, or a nearby landmark/i
+  );
+
+  const followUpRes = applySemanticInterpretation(
+    partialRes.session,
+    business,
+    'Flat 402, Lotus Apt, Kothrud',
+    makeInterpretation({
+      intent: 'provide_fields',
+      field_updates: [
+        {
+          field_key: 'visit_address',
+          proposed_value: 'Flat 402, Lotus Apt, Kothrud',
+          evidence_text: 'Flat 402, Lotus Apt, Kothrud',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(followUpRes.session.state, 'awaiting_confirmation');
+  assert.equal(followUpRes.session.pendingAddressDetailKey, null);
+  assert.equal(followUpRes.session.fieldStates?.visit_address, 'validated');
+  assert.equal(
+    followUpRes.session.collectedData.visit_address,
+    'Flat 402, Lotus Apt, Kothrud, Pune'
+  );
+
+  // 3. Address correction with incomplete new locality re-opens pendingAddressDetailKey; complete new address updates cleanly
+  const incompleteCorr = applySemanticInterpretation(
+    followUpRes.session,
+    business,
+    'Change address to Baner, Pune',
+    makeInterpretation({
+      intent: 'field_correction',
+      field_updates: [
+        {
+          field_key: 'visit_address',
+          proposed_value: 'Baner, Pune',
+          evidence_text: 'Baner, Pune',
+          is_correction: true,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(incompleteCorr.session.state, 'collecting_fields');
+  assert.equal(incompleteCorr.session.pendingAddressDetailKey, 'visit_address');
+  assert.equal(incompleteCorr.session.fieldStates?.visit_address, 'proposed');
+  assert.equal(incompleteCorr.session.collectedData.visit_address, 'Baner, Pune');
+
+  const completeCorr = applySemanticInterpretation(
+    followUpRes.session,
+    business,
+    'Change address to Bungalow 7, Near Pancard Club, Baner, Pune',
+    makeInterpretation({
+      intent: 'field_correction',
+      field_updates: [
+        {
+          field_key: 'visit_address',
+          proposed_value: 'Bungalow 7, Near Pancard Club, Baner, Pune',
+          evidence_text: 'Bungalow 7, Near Pancard Club, Baner, Pune',
+          is_correction: true,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(completeCorr.session.state, 'awaiting_confirmation');
+  assert.equal(completeCorr.session.pendingAddressDetailKey, null);
+  assert.equal(
+    completeCorr.session.collectedData.visit_address,
+    'Bungalow 7, Near Pancard Club, Baner, Pune'
+  );
+
+  // 4. Request types without an address field (req_appointment) never trigger address collection
+  const stdAppt = applySemanticInterpretation(
+    makeSession('en'),
+    business,
+    'Book appointment for Asha Rao 9876543210, General Dental Consultation, Tomorrow Morning',
+    makeInterpretation({
+      intent: 'request_creation',
+      matched_request_type_id: 'req_appointment',
+      field_updates: [
+        { field_key: 'patient_name', proposed_value: 'Asha Rao', evidence_text: 'Asha Rao', is_correction: false, skip_requested: false },
+        { field_key: 'mobile_number', proposed_value: '9876543210', evidence_text: '9876543210', is_correction: false, skip_requested: false },
+        { field_key: 'service_name', proposed_value: 'General Dental Consultation', evidence_text: 'General Dental Consultation', is_correction: false, skip_requested: false },
+        { field_key: 'preferred_date', proposed_value: 'Tomorrow', evidence_text: 'Tomorrow', is_correction: false, skip_requested: false },
+        { field_key: 'preferred_slot', proposed_value: 'Morning (9:30 AM - 1:00 PM)', evidence_text: 'Morning', is_correction: false, skip_requested: false },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(stdAppt.session.pendingAddressDetailKey, null);
+  assert.equal(stdAppt.session.collectedData.visit_address, undefined);
+});
+
+test('Confirmation & phone readback: spaced digits and full field summary without silent submission of invalid edits', () => {
+  const business = makeHomeVisitBusiness();
+  assert.equal(formatPhoneDigitsForReadback('9876543210'), '9 8 7 6 5 4 3 2 1 0');
+
+  const apptReq = business.requestTypes.find((r) => r.id === 'req_appointment')!;
+  const apptConfirm = buildConfirmationText(
+    apptReq,
+    {
+      patient_name: 'Suresh Kulkarni',
+      mobile_number: '9876543210',
+      service_name: 'Teeth Cleaning & Polishing',
+      preferred_date: 'Tomorrow',
+      preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+    },
+    'en'
+  );
+  assert.match(apptConfirm, /Patient Full Name: Suresh Kulkarni/);
+  assert.match(apptConfirm, /Mobile Number: 9 8 7 6 5 4 3 2 1 0/);
+  assert.match(apptConfirm, /Service Needed: Teeth Cleaning & Polishing/);
+  assert.match(apptConfirm, /Preferred Date: Tomorrow/);
+  assert.match(apptConfirm, /Preferred Time Slot: Morning \(9:30 AM - 1:00 PM\)/);
+
+  const homeReq = business.requestTypes.find((r) => r.id === 'req_home_visit')!;
+  const homeConfirm = buildConfirmationText(
+    homeReq,
+    {
+      patient_name: 'Suresh Kulkarni',
+      mobile_number: '9876543210',
+      visit_address: 'Flat 402, Lotus Apt, Kothrud, Pune',
+    },
+    'en'
+  );
+  assert.match(homeConfirm, /Visit Address: Flat 402, Lotus Apt, Kothrud, Pune/);
+  assert.match(homeConfirm, /Mobile Number: 9 8 7 6 5 4 3 2 1 0/);
+
+  // Invalid phone edit during awaiting_confirmation is rejected and does not submit or overwrite
+  const confirmSession: ConversationSession = {
+    ...makeSession('en'),
+    state: 'awaiting_confirmation',
+    activeRequestTypeId: 'req_appointment',
+    collectedData: {
+      patient_name: 'Suresh Kulkarni',
+      mobile_number: '9876543210',
+      service_name: 'Teeth Cleaning & Polishing',
+      preferred_date: 'Tomorrow',
+      preferred_slot: 'Morning (9:30 AM - 1:00 PM)',
+    },
+    fieldStates: {
+      patient_name: 'validated',
+      mobile_number: 'validated',
+      service_name: 'validated',
+      preferred_date: 'validated',
+      preferred_slot: 'validated',
+    },
+  };
+
+  const invalidEditRes = applySemanticInterpretation(
+    confirmSession,
+    business,
+    'Change mobile number to 12345',
+    makeInterpretation({
+      intent: 'field_correction',
+      field_updates: [
+        {
+          field_key: 'mobile_number',
+          proposed_value: '12345',
+          evidence_text: '12345',
+          is_correction: true,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(invalidEditRes.createdOrUpdatedRequest, null);
+  assert.equal(invalidEditRes.session.state, 'awaiting_confirmation');
+  assert.equal(invalidEditRes.session.collectedData.mobile_number, '9876543210');
+  assert.match(
+    invalidEditRes.session.messages[invalidEditRes.session.messages.length - 1]?.content || '',
+    /valid 10-digit mobile number/i
+  );
+});
+
+test('Marathi conversation workflow with mocked semantic interpreter: greeting, request, FAQ, clarification, address, correction, retry, and confirmation', async () => {
+  const business = makeHomeVisitBusiness();
+
+  // 1. Marathi initial greeting
+  const greeting = createInitialGreeting(business, 'mr');
+  assert.match(greeting, /नमस्कार!/);
+  assert.match(greeting, /देऊ शकते/);
+  assert.match(greeting, /मदत करू शकते/);
+
+  // 2. Marathi clarification (generic pricing & candidate service ambiguity)
+  const mrGenericPrice = applySemanticInterpretation(
+    makeSession('mr'),
+    business,
+    'किती खर्च येतो?',
+    makeInterpretation({
+      intent: 'clarification_needed',
+      detected_language: 'mr',
+      pricing_query: true,
+      needs_clarification: true,
+    }),
+    nextReqId
+  );
+  assert.match(
+    mrGenericPrice.session.messages[mrGenericPrice.session.messages.length - 1]?.content || '',
+    /प्रत्येक सेवेचे शुल्क वेगळे असते/
+  );
+
+  const mrAmbiguous = applySemanticInterpretation(
+    makeSession('mr'),
+    business,
+    'तपासणी की रूट कॅनाल?',
+    makeInterpretation({
+      intent: 'clarification_needed',
+      detected_language: 'mr',
+      service_ambiguity: {
+        is_ambiguous: true,
+        candidate_service_ids: ['srv_consultation', 'srv_root_canal'],
+      },
+      needs_clarification: true,
+    }),
+    nextReqId
+  );
+  assert.match(
+    mrAmbiguous.session.messages[mrAmbiguous.session.messages.length - 1]?.content || '',
+    /कृपया स्पष्ट करा की तुम्हाला यापैकी कोणत्या सेवेबद्दल माहिती हवी आहे/
+  );
+
+  // 3. Start Home Dental Visit request in Marathi
+  let session = makeSession('mr');
+  let res = await processCustomerMessageWithInterpreter(
+    session,
+    business,
+    'मला घरगुती तपासणीसाठी अपॉइंटमेंट बुक करायची आहे',
+    nextReqId,
+    {
+      interpreter: async () =>
+        makeInterpretation({
+          intent: 'request_creation',
+          detected_language: 'mr',
+          matched_request_type_id: 'req_home_visit',
+        }),
+    }
+  );
+  session = res.session;
+  assert.equal(session.language, 'mr');
+  assert.equal(session.state, 'collecting_fields');
+  assert.equal(session.pendingFieldKey, 'patient_name');
+  assert.match(session.messages[session.messages.length - 1]?.content || '', /नक्कीच, मी तुमची "Home Dental Visit" विनंती नोंदवण्यात मदत करते/);
+  assert.match(session.messages[session.messages.length - 1]?.content || '', /रुग्णाचे नाव सांगा/);
+
+  // 4. Provide Marathi name + numeric phone (numeric input preserves 'mr')
+  res = await processCustomerMessageWithInterpreter(
+    session,
+    business,
+    'माझं नाव स्नेहा जोशी आहे आणि माझा नंबर 9876543210 आहे',
+    nextReqId,
+    {
+      interpreter: async () =>
+        makeInterpretation({
+          intent: 'provide_fields',
+          detected_language: 'mr',
+          field_updates: [
+            { field_key: 'patient_name', proposed_value: 'माझं नाव स्नेहा जोशी आहे', evidence_text: 'स्नेहा जोशी', is_correction: false, skip_requested: false },
+            { field_key: 'mobile_number', proposed_value: '9876543210', evidence_text: '9876543210', is_correction: false, skip_requested: false },
+          ],
+        }),
+    }
+  );
+  session = res.session;
+  assert.equal(session.language, 'mr');
+  assert.equal(session.collectedData.patient_name, 'स्नेहा जोशी');
+  assert.equal(session.collectedData.mobile_number, '9876543210');
+  assert.equal(session.pendingFieldKey, 'visit_address');
+
+  // 5. Mid-workflow Marathi FAQ preserves collected fields & pendingFieldKey
+  res = await processCustomerMessageWithInterpreter(
+    session,
+    business,
+    'तपासणी शुल्क किती आहे?',
+    nextReqId,
+    {
+      interpreter: async () =>
+        makeInterpretation({
+          intent: 'faq',
+          detected_language: 'mr',
+          pricing_query: true,
+          matched_faq_id: 'faq_fee',
+        }),
+    }
+  );
+  session = res.session;
+  assert.equal(session.pendingFieldKey, 'visit_address');
+  assert.equal(session.collectedData.patient_name, 'स्नेहा जोशी');
+  const faqReply = session.messages[session.messages.length - 1]?.content || '';
+  assert.match(faqReply, /सामान्य डेंटल तपासणी \(कन्सल्टेशन\) शुल्क ४०० रुपये आहे/);
+  assert.match(faqReply, /भेटीचा पूर्ण पत्ता सांगा/);
+
+  // 6. Marathi interpreter failure returns feminine Marathi retry reply and preserves state
+  const mrRetry = await processCustomerMessageWithInterpreter(
+    session,
+    business,
+    'कोथरूड, पुणे',
+    nextReqId,
+    {
+      interpreter: async () => {
+        throw new SemanticInterpreterError('Timeout', 'TIMEOUT', 504);
+      },
+    }
+  );
+  const retryReply = mrRetry.session.messages[mrRetry.session.messages.length - 1]?.content || '';
+  assert.match(retryReply, /नीट समजू शकले नाही/);
+  assert.doesNotMatch(retryReply, /शकलो नाही/);
+  assert.equal(mrRetry.session.pendingFieldKey, 'visit_address');
+
+  // 7. Locality-only Marathi address -> Marathi address detail prompt -> detail merge
+  res = await processCustomerMessageWithInterpreter(
+    session,
+    business,
+    'कोथरूड, पुणे',
+    nextReqId,
+    {
+      interpreter: async () =>
+        makeInterpretation({
+          intent: 'provide_fields',
+          detected_language: 'mr',
+          field_updates: [
+            { field_key: 'visit_address', proposed_value: 'कोथरूड, पुणे', evidence_text: 'कोथरूड, पुणे', is_correction: false, skip_requested: false },
+          ],
+        }),
+    }
+  );
+  session = res.session;
+  assert.equal(session.pendingAddressDetailKey, 'visit_address');
+  assert.equal(session.fieldStates?.visit_address, 'proposed');
+  assert.match(
+    session.messages[session.messages.length - 1]?.content || '',
+    /फ्लॅट\/घर क्रमांक, इमारतीचे नाव किंवा जवळची खूण/
+  );
+
+  res = await processCustomerMessageWithInterpreter(
+    session,
+    business,
+    'फ्लॅट ३०२, कमल इमारत, कोथरूड',
+    nextReqId,
+    {
+      interpreter: async () =>
+        makeInterpretation({
+          intent: 'provide_fields',
+          detected_language: 'mr',
+          field_updates: [
+            {
+              field_key: 'visit_address',
+              proposed_value: 'फ्लॅट ३०२, कमल इमारत, कोथरूड',
+              evidence_text: 'फ्लॅट ३०२, कमल इमारत, कोथरूड',
+              is_correction: false,
+              skip_requested: false,
+            },
+          ],
+        }),
+    }
+  );
+  session = res.session;
+  assert.equal(session.state, 'awaiting_confirmation');
+  assert.equal(session.collectedData.visit_address, 'फ्लॅट ३०२, कमल इमारत, कोथरूड, पुणे');
+  const confirmContent = session.messages[session.messages.length - 1]?.content || '';
+  assert.match(confirmContent, /कृपया तुमच्या "Home Dental Visit" विनंतीचा तपशील तपासा/);
+  assert.match(confirmContent, /9 8 7 6 5 4 3 2 1 0/);
+
+  // 8. Marathi correction updates phone and re-prompts confirmation
+  res = await processCustomerMessageWithInterpreter(
+    session,
+    business,
+    'माझा नंबर 9765432109 करा',
+    nextReqId,
+    {
+      interpreter: async () =>
+        makeInterpretation({
+          intent: 'field_correction',
+          detected_language: 'mr',
+          field_updates: [
+            {
+              field_key: 'mobile_number',
+              proposed_value: '9765432109',
+              evidence_text: '9765432109',
+              is_correction: true,
+              skip_requested: false,
+            },
+          ],
+        }),
+    }
+  );
+  session = res.session;
+  assert.equal(session.state, 'awaiting_confirmation');
+  assert.equal(session.collectedData.mobile_number, '9765432109');
+  assert.match(session.messages[session.messages.length - 1]?.content || '', /9 7 6 5 4 3 2 1 0 9/);
+
+  // 9. Marathi final confirmation submits with language 'mr' and committed fieldStates
+  res = await processCustomerMessageWithInterpreter(
+    session,
+    business,
+    'होय, नक्की सबमिट करा',
+    nextReqId,
+    {
+      interpreter: async () =>
+        makeInterpretation({
+          intent: 'confirmation',
+          detected_language: 'mr',
+        }),
+    }
+  );
+  assert.equal(res.session.state, 'submitted');
+  assert.equal(res.session.language, 'mr');
+  assert.ok(res.createdOrUpdatedRequest);
+  assert.equal(res.createdOrUpdatedRequest.language, 'mr');
+  assert.equal(res.createdOrUpdatedRequest.customerName, 'स्नेहा जोशी');
+  assert.equal(res.createdOrUpdatedRequest.customerPhone, '9765432109');
+  assert.equal(res.createdOrUpdatedRequest.fields.visit_address, 'फ्लॅट ३०२, कमल इमारत, कोथरूड, पुणे');
+  assert.equal(res.session.fieldStates?.visit_address, 'committed');
+  assert.match(
+    res.session.messages[res.session.messages.length - 1]?.content || '',
+    /यशस्वीरित्या नोंदवली गेली आहे/
+  );
+});
+

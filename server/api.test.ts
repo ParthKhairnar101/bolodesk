@@ -6,6 +6,11 @@ import path from 'node:path';
 import test, { after, before } from 'node:test';
 import { closeDb, createSampleBusinessConfig, generateRequestId, getDb, saveBusinessConfig } from './db.ts';
 import { createApiApp } from './routes.ts';
+import {
+  SARVAM_CHAT_COMPLETIONS_ENDPOINT,
+  SARVAM_INTERPRETER_MODEL,
+  type SemanticInterpretation,
+} from './semanticInterpreter.ts';
 import type { BusinessConfig, ConversationSession, ServiceRequestRecord } from './types.ts';
 
 let tempDir = '';
@@ -510,3 +515,436 @@ test('Non-destructive DB migration adds Hindi fee keywords and missing localized
   assert.equal(lastMsg?.metadata?.intent, 'faq');
   assert.match(lastMsg?.content || '', /सामान्य डेंटल कंसल्टेशन शुल्क 400 रुपये है/);
 });
+
+function makeApiInterpretation(overrides: Partial<SemanticInterpretation> = {}): SemanticInterpretation {
+  return {
+    intent: 'unclear',
+    detected_language: 'en',
+    matched_faq_id: null,
+    matched_service_id: null,
+    matched_request_type_id: null,
+    pricing_query: false,
+    service_ambiguity: {
+      is_ambiguous: false,
+      candidate_service_ids: [],
+    },
+    field_updates: [],
+    needs_clarification: false,
+    clarification_reason: null,
+    escalation_reason: null,
+    confidence_note: 'api-test',
+    ...overrides,
+  };
+}
+
+test('API semantic interpreter: invokes Sarvam 105B when configured, preserves metadata & fieldStates, recovers safely on failures, and bypasses LLM for explicit confirm/cancel', async () => {
+  // Ensure clean Arogya Care business with an address-enabled request type
+  const sampleBiz = createSampleBusinessConfig();
+  sampleBiz.requestTypes.push({
+    id: 'req_home_visit',
+    name: 'Home Dental Visit',
+    description: 'Home checkup visit.',
+    keywords: ['home visit', 'address'],
+    confirmationLabel: 'Home Dental Visit',
+    fields: [
+      {
+        key: 'patient_name',
+        label: 'Patient Full Name',
+        type: 'text',
+        required: true,
+        placeholder: 'Full name',
+        options: [],
+        promptEn: 'Please provide patient name.',
+        promptHi: 'कृपया नाम बताएं।',
+        promptHinglish: 'Patient ka naam batayein.',
+        promptMr: 'कृपया रुग्णाचे नाव सांगा.',
+      },
+      {
+        key: 'mobile_number',
+        label: 'Mobile Number',
+        type: 'phone',
+        required: true,
+        placeholder: '10-digit mobile number',
+        options: [],
+        promptEn: 'Please provide 10-digit mobile number.',
+        promptHi: 'कृपया मोबाइल नंबर बताएं।',
+        promptHinglish: '10-digit mobile number batayein.',
+        promptMr: 'कृपया १० अंकी मोबाईल नंबर सांगा.',
+      },
+      {
+        key: 'visit_address',
+        label: 'Visit Address',
+        type: 'address',
+        required: true,
+        placeholder: 'Full address',
+        options: [],
+        promptEn: 'Please share the full visit address.',
+        promptHi: 'कृपया पूरा पता बताएं।',
+        promptHinglish: 'Please poora address batayein.',
+        promptMr: 'कृपया पूर्ण पत्ता सांगा.',
+      },
+    ],
+  });
+  const saveBizRes = await apiJson<{ business: BusinessConfig }>('/api/business', {
+    method: 'PUT',
+    body: JSON.stringify(sampleBiz),
+  });
+  assert.equal(saveBizRes.status, 200);
+
+  const realFetch = globalThis.fetch;
+  const prevSarvamKey = process.env.SARVAM_API_KEY;
+  process.env.SARVAM_API_KEY = 'mock_sarvam_test_key';
+
+  const sarvamCalls: Array<{
+    url: string;
+    apiKey: string | null;
+    body: Record<string, unknown>;
+  }> = [];
+  let nextSarvamHandler: () => Promise<Response> | Response = () => {
+    throw new Error('Unexpected Sarvam fetch call');
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === SARVAM_CHAT_COMPLETIONS_ENDPOINT) {
+      const headers = new Headers(init?.headers);
+      const parsedBody =
+        typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      sarvamCalls.push({
+        url,
+        apiKey: headers.get('api-subscription-key'),
+        body: parsedBody,
+      });
+      return await nextSarvamHandler();
+    }
+    return realFetch(input as RequestInfo | URL, init);
+  }) as typeof fetch;
+
+  try {
+    // 1. Start a Marathi conversation
+    const convRes = await apiJson<{ session: ConversationSession }>('/api/desk/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ language: 'mr' }),
+    });
+    assert.equal(convRes.status, 201);
+    const convId = convRes.data.session.id;
+    assert.equal(convRes.data.session.language, 'mr');
+
+    // 2. Ambiguous service turn -> verifies Sarvam 105B call, auth header, and candidateServices metadata
+    nextSarvamHandler = () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify(
+                  makeApiInterpretation({
+                    intent: 'clarification_needed',
+                    detected_language: 'mr',
+                    service_ambiguity: {
+                      is_ambiguous: true,
+                      candidate_service_ids: ['srv_consultation', 'srv_root_canal'],
+                    },
+                    needs_clarification: true,
+                  })
+                ),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    const ambRes = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'तपासणी की रूट कॅनाल?' }),
+      }
+    );
+    assert.equal(ambRes.status, 200);
+    assert.equal(sarvamCalls.length, 1);
+    assert.equal(sarvamCalls[0].apiKey, 'mock_sarvam_test_key');
+    assert.equal(sarvamCalls[0].body.model, SARVAM_INTERPRETER_MODEL);
+    const ambMsg = ambRes.data.session.messages[ambRes.data.session.messages.length - 1];
+    assert.equal(ambMsg?.metadata?.intent, 'clarification_needed');
+    assert.deepEqual(ambMsg?.metadata?.candidateServices, [
+      'General Dental Consultation',
+      'Root Canal Assessment',
+    ]);
+
+    // 3. Service detail query -> preserves serviceName metadata
+    nextSarvamHandler = () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify(
+                  makeApiInterpretation({
+                    intent: 'service_detail',
+                    detected_language: 'mr',
+                    matched_service_id: 'srv_root_canal',
+                    pricing_query: true,
+                  })
+                ),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    const svcRes = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'रूट कॅनालचे शुल्क किती आहे?' }),
+      }
+    );
+    assert.equal(svcRes.status, 200);
+    assert.equal(sarvamCalls.length, 2);
+    const svcMsg = svcRes.data.session.messages[svcRes.data.session.messages.length - 1];
+    assert.equal(svcMsg?.metadata?.intent, 'service_detail');
+    assert.equal(svcMsg?.metadata?.serviceName, 'Root Canal Assessment');
+    assert.match(svcMsg?.content || '', /Rs\. 4,500 onwards/);
+
+    // 4. Start Home Dental Visit with partial address -> sets state, fieldStates ('validated' & 'proposed'), and pendingAddressDetailKey
+    nextSarvamHandler = () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify(
+                  makeApiInterpretation({
+                    intent: 'request_creation',
+                    detected_language: 'mr',
+                    matched_request_type_id: 'req_home_visit',
+                    field_updates: [
+                      {
+                        field_key: 'patient_name',
+                        proposed_value: 'अनिता देशमुख',
+                        evidence_text: 'अनिता देशमुख',
+                        is_correction: false,
+                        skip_requested: false,
+                      },
+                      {
+                        field_key: 'mobile_number',
+                        proposed_value: '9876543210',
+                        evidence_text: '9876543210',
+                        is_correction: false,
+                        skip_requested: false,
+                      },
+                      {
+                        field_key: 'visit_address',
+                        proposed_value: 'कोथरूड, पुणे',
+                        evidence_text: 'कोथरूड, पुणे',
+                        is_correction: false,
+                        skip_requested: false,
+                      },
+                    ],
+                  })
+                ),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    const startHomeRes = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'माझं नाव अनिता देशमुख, नंबर 9876543210, पत्ता कोथरूड, पुणे' }),
+      }
+    );
+    assert.equal(startHomeRes.status, 200);
+    assert.equal(startHomeRes.data.session.state, 'collecting_fields');
+    assert.equal(startHomeRes.data.session.activeRequestTypeId, 'req_home_visit');
+    assert.equal(startHomeRes.data.session.pendingFieldKey, 'visit_address');
+    assert.equal(startHomeRes.data.session.pendingAddressDetailKey, 'visit_address');
+    assert.deepEqual(startHomeRes.data.session.fieldStates, {
+      patient_name: 'validated',
+      mobile_number: 'validated',
+      visit_address: 'proposed',
+    });
+
+    // 5. Interpreter failures (HTTP 500, timeout, malformed JSON, invented FAQ ID) -> interpretation_retry & zero state corruption
+    const failureHandlers: Array<() => Promise<Response> | Response> = [
+      () => new Response('upstream error', { status: 500 }),
+      () => {
+        const timeoutErr = new Error('Timed out');
+        timeoutErr.name = 'TimeoutError';
+        throw timeoutErr;
+      },
+      () =>
+        new Response(
+          JSON.stringify({ choices: [{ message: { content: '{bad-json' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+      () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify(
+                    makeApiInterpretation({
+                      intent: 'faq',
+                      detected_language: 'mr',
+                      matched_faq_id: 'faq_invented_999',
+                    })
+                  ),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    ];
+
+    for (const handler of failureHandlers) {
+      nextSarvamHandler = handler;
+      const failRes = await apiJson<{ session: ConversationSession; request: ServiceRequestRecord | null }>(
+        `/api/desk/conversations/${convId}/message`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ message: 'फ्लॅट २०४, सूर्य अपार्टमेंट' }),
+        }
+      );
+      assert.equal(failRes.status, 200);
+      assert.equal(failRes.data.request, null);
+      assert.equal(failRes.data.session.state, 'collecting_fields');
+      assert.equal(failRes.data.session.activeRequestTypeId, 'req_home_visit');
+      assert.equal(failRes.data.session.pendingFieldKey, 'visit_address');
+      assert.equal(failRes.data.session.pendingAddressDetailKey, 'visit_address');
+      assert.deepEqual(failRes.data.session.collectedData, {
+        patient_name: 'अनिता देशमुख',
+        mobile_number: '9876543210',
+        visit_address: 'कोथरूड, पुणे',
+      });
+      assert.deepEqual(failRes.data.session.fieldStates, {
+        patient_name: 'validated',
+        mobile_number: 'validated',
+        visit_address: 'proposed',
+      });
+      const lastMsg = failRes.data.session.messages[failRes.data.session.messages.length - 1];
+      assert.equal(lastMsg?.metadata?.intent, 'interpretation_retry');
+    }
+
+    // Confirm persisted DB state matches intact draft
+    const persistedDraft = await apiJson<{ session: ConversationSession }>(`/api/desk/conversations/${convId}`);
+    assert.equal(persistedDraft.status, 200);
+    assert.equal(persistedDraft.data.session.pendingAddressDetailKey, 'visit_address');
+    assert.equal(persistedDraft.data.session.collectedData.visit_address, 'कोथरूड, पुणे');
+
+    // 6. Provide follow-up address detail -> merges cleanly and enters awaiting_confirmation
+    nextSarvamHandler = () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify(
+                  makeApiInterpretation({
+                    intent: 'provide_fields',
+                    detected_language: 'mr',
+                    field_updates: [
+                      {
+                        field_key: 'visit_address',
+                        proposed_value: 'फ्लॅट २०४, सूर्य अपार्टमेंट, कोथरूड',
+                        evidence_text: 'फ्लॅट २०४, सूर्य अपार्टमेंट, कोथरूड',
+                        is_correction: false,
+                        skip_requested: false,
+                      },
+                    ],
+                  })
+                ),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    const addrDoneRes = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'फ्लॅट २०४, सूर्य अपार्टमेंट, कोथरूड' }),
+      }
+    );
+    assert.equal(addrDoneRes.status, 200);
+    assert.equal(addrDoneRes.data.session.state, 'awaiting_confirmation');
+    assert.equal(addrDoneRes.data.session.pendingAddressDetailKey, null);
+    assert.equal(
+      addrDoneRes.data.session.collectedData.visit_address,
+      'फ्लॅट २०४, सूर्य अपार्टमेंट, कोथरूड, पुणे'
+    );
+    assert.equal(addrDoneRes.data.session.fieldStates?.visit_address, 'validated');
+
+    // 7. Explicit action: 'confirm' MUST submit cleanly WITHOUT calling Sarvam LLM
+    const sarvamCallsBeforeConfirm = sarvamCalls.length;
+    const confirmRes = await apiJson<{ session: ConversationSession; request: ServiceRequestRecord }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'Confirm', action: 'confirm' }),
+      }
+    );
+    assert.equal(confirmRes.status, 200);
+    assert.equal(sarvamCalls.length, sarvamCallsBeforeConfirm);
+    assert.equal(confirmRes.data.session.state, 'submitted');
+    assert.equal(confirmRes.data.session.language, 'mr');
+    assert.ok(confirmRes.data.request);
+    assert.equal(confirmRes.data.request.language, 'mr');
+    assert.equal(
+      confirmRes.data.request.fields.visit_address,
+      'फ्लॅट २०४, सूर्य अपार्टमेंट, कोथरूड, पुणे'
+    );
+    assert.equal(confirmRes.data.session.fieldStates?.visit_address, 'committed');
+    const submittedMsg = confirmRes.data.session.messages[confirmRes.data.session.messages.length - 1];
+    assert.equal(submittedMsg?.metadata?.intent, 'request_submitted');
+    assert.equal(submittedMsg?.metadata?.requestId, confirmRes.data.request.id);
+
+    // 8. Explicit action: 'cancel' on a separate draft MUST also bypass Sarvam LLM
+    const conv2 = await apiJson<{ session: ConversationSession }>('/api/desk/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ language: 'en' }),
+    });
+    assert.equal(conv2.status, 201);
+    const start2 = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${conv2.data.session.id}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'Book appointment', requestTypeId: 'req_appointment' }),
+      }
+    );
+    assert.equal(start2.status, 200);
+    assert.equal(sarvamCalls.length, sarvamCallsBeforeConfirm);
+
+    const cancel2 = await apiJson<{ session: ConversationSession; request: ServiceRequestRecord | null }>(
+      `/api/desk/conversations/${conv2.data.session.id}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'Cancel', action: 'cancel' }),
+      }
+    );
+    assert.equal(cancel2.status, 200);
+    assert.equal(sarvamCalls.length, sarvamCallsBeforeConfirm);
+    assert.equal(cancel2.data.request, null);
+    assert.equal(cancel2.data.session.state, 'idle');
+    assert.equal(cancel2.data.session.activeRequestTypeId, null);
+  } finally {
+    globalThis.fetch = realFetch;
+    if (prevSarvamKey !== undefined) {
+      process.env.SARVAM_API_KEY = prevSarvamKey;
+    } else {
+      delete process.env.SARVAM_API_KEY;
+    }
+    await apiJson('/api/business/reset-sample', { method: 'POST' });
+  }
+});
+
