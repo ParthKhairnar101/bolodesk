@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MicVAD } from '@ricky0123/vad-web';
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Edit3,
   Loader2,
   MessageSquare,
   Mic,
+  Pause,
   PhoneForwarded,
+  Play,
+  Radio,
   RotateCcw,
   Send,
   Square,
@@ -16,6 +22,14 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { api } from '../api/client';
+import {
+  AutoplayBlockedError,
+  createLiveConversationController,
+  LIVE_STATUS_LABELS,
+  type LiveConversationController,
+  type LiveConversationSnapshot,
+  type LiveSpeechMessage,
+} from '../services/liveConversationController';
 import {
   base64AudioToBlob,
   convertBlobToMono16kWav,
@@ -41,6 +55,7 @@ import type {
 interface CustomerVoiceDeskViewProps {
   business: BusinessConfig;
   session: ConversationSession | null;
+  isCustomerMode?: boolean;
   onSessionChange: (session: ConversationSession) => void;
   onRequestCreated: (request: ServiceRequestRecord) => void;
   onNavigate: (screen: ActiveScreen, focusRequestId?: string) => void;
@@ -53,6 +68,10 @@ const LANGUAGE_LABELS: Record<SupportedLanguage, string> = {
   hinglish: 'Hinglish',
   mr: 'मराठी',
 };
+
+// Minimal valid 1-sample silent WAV used strictly to unlock mobile audio elements inside user gesture.
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 function formatTime(iso: string): string {
   try {
@@ -71,6 +90,7 @@ function formatTimer(seconds: number): string {
 export function CustomerVoiceDeskView({
   business,
   session,
+  isCustomerMode = false,
   onSessionChange,
   onRequestCreated,
   onNavigate,
@@ -81,8 +101,10 @@ export function CustomerVoiceDeskView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [editingFields, setEditingFields] = useState(false);
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
+  const [mobileDetailsExpanded, setMobileDetailsExpanded] = useState(false);
+  const [mobileServicesOpen, setMobileServicesOpen] = useState(false);
 
-  // Sarvam voice status & capture state
+  // Sarvam voice status & push-to-talk capture state
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [voiceStatusLoaded, setVoiceStatusLoaded] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
@@ -90,7 +112,16 @@ export function CustomerVoiceDeskView({
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
 
-  // Transcript review before sending
+  // Hands-free Live Conversation state
+  const [liveSnapshot, setLiveSnapshot] = useState<LiveConversationSnapshot>({
+    status: 'idle',
+    active: false,
+    error: null,
+    notice: null,
+    autoplayBlockedMessage: null,
+  });
+
+  // Transcript review before sending (push-to-talk fallback)
   const [pendingTranscript, setPendingTranscript] = useState<{
     text: string;
     detectedLanguage: SupportedLanguage;
@@ -112,14 +143,27 @@ export function CustomerVoiceDeskView({
   const audioChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const unlockedAudioRef = useRef<HTMLAudioElement | null>(null);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
   const playedMessageIdsRef = useRef<Set<string>>(new Set());
   const greetingHandledSessionsRef = useRef<Set<string>>(new Set());
-  const greetingWaiterAbortRef = useRef<((mode: 'stopped' | 'cancelled') => void) | null>(null);
+  const playbackAbortRef = useRef<(() => void) | null>(null);
   const isStartingVoiceRef = useRef(false);
   const convGenerationRef = useRef(0);
   const prevSessionIdRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
+
+  const onSessionChangeRef = useRef(onSessionChange);
+  const onRequestCreatedRef = useRef(onRequestCreated);
+  const liveControllerRef = useRef<LiveConversationController | null>(null);
+
+  useEffect(() => {
+    onSessionChangeRef.current = onSessionChange;
+  }, [onSessionChange]);
+
+  useEffect(() => {
+    onRequestCreatedRef.current = onRequestCreated;
+  }, [onRequestCreated]);
 
   const stopStreamTracks = useCallback(() => {
     if (recordTimerRef.current !== null) {
@@ -134,33 +178,306 @@ export function CustomerVoiceDeskView({
 
   const stopAudioPlayback = useCallback(() => {
     if (audioElRef.current) {
+      audioElRef.current.onended = null;
+      audioElRef.current.onerror = null;
       audioElRef.current.pause();
       audioElRef.current.currentTime = 0;
       audioElRef.current = null;
     }
-    setPlayingMsgId(null);
-    if (greetingWaiterAbortRef.current) {
-      const resolveWaiter = greetingWaiterAbortRef.current;
-      greetingWaiterAbortRef.current = null;
-      resolveWaiter('stopped');
+    if (isMountedRef.current) {
+      setPlayingMsgId(null);
+    }
+    if (playbackAbortRef.current) {
+      const abort = playbackAbortRef.current;
+      playbackAbortRef.current = null;
+      abort();
     }
   }, []);
 
   const clearAudioCache = useCallback(() => {
-    if (greetingWaiterAbortRef.current) {
-      const resolveWaiter = greetingWaiterAbortRef.current;
-      greetingWaiterAbortRef.current = null;
-      resolveWaiter('cancelled');
-    }
-    if (audioElRef.current) {
-      audioElRef.current.pause();
-      audioElRef.current.currentTime = 0;
-      audioElRef.current = null;
-    }
-    setPlayingMsgId(null);
+    stopAudioPlayback();
     audioCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
     audioCacheRef.current.clear();
+  }, [stopAudioPlayback]);
+
+  const unlockAudioPlayback = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        window.setTimeout(() => {
+          void ctx.close().catch(() => {});
+        }, 250);
+      }
+
+      if (!unlockedAudioRef.current) {
+        unlockedAudioRef.current = new Audio();
+      }
+      const el = unlockedAudioRef.current;
+      el.muted = true;
+      el.src = SILENT_WAV_DATA_URI;
+      void el.play().then(() => {
+        el.pause();
+        el.currentTime = 0;
+        el.muted = false;
+      }).catch(() => {
+        el.muted = false;
+      });
+    } catch {
+      // Ignore gesture unlock errors
+    }
   }, []);
+
+  const getOrSynthesizeAudioUrl = useCallback(
+    async (msg: { id: string; content: string; language: SupportedLanguage }): Promise<string> => {
+      const cachedUrl = audioCacheRef.current.get(msg.id);
+      if (cachedUrl) {
+        return cachedUrl;
+      }
+
+      setSynthesizingMsgId(msg.id);
+      try {
+        const res = await api.synthesizeSpeech(msg.content, msg.language);
+        const blob = base64AudioToBlob(res.audioBase64, res.mimeType);
+        const url = URL.createObjectURL(blob);
+        audioCacheRef.current.set(msg.id, url);
+        return url;
+      } finally {
+        if (isMountedRef.current) {
+          setSynthesizingMsgId(null);
+        }
+      }
+    },
+    []
+  );
+
+  const playAudioUrl = useCallback(
+    async (msgId: string, audioUrl: string) => {
+      stopAudioPlayback();
+      const audio = unlockedAudioRef.current || new Audio();
+      unlockedAudioRef.current = audio;
+      audio.muted = false;
+      audio.src = audioUrl;
+      audio.currentTime = 0;
+      audioElRef.current = audio;
+
+      audio.onended = () => {
+        if (isMountedRef.current) {
+          setPlayingMsgId(null);
+        }
+      };
+      audio.onerror = () => {
+        if (isMountedRef.current) {
+          setPlayingMsgId(null);
+          setVoiceError('Unable to play synthesized audio in this browser.');
+        }
+      };
+
+      try {
+        setPlayingMsgId(msgId);
+        setAutoplayBlockedMsgId(null);
+        await audio.play();
+        playedMessageIdsRef.current.add(msgId);
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        setPlayingMsgId(null);
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          setAutoplayBlockedMsgId(msgId);
+        } else {
+          setVoiceError('Audio playback was blocked or failed. Click Listen to replay.');
+        }
+      }
+    },
+    [stopAudioPlayback]
+  );
+
+  const playMessageAndWait = useCallback(
+    async (
+      message: VoiceGreetingMessage | LiveSpeechMessage,
+      expectedGeneration?: number
+    ): Promise<void> => {
+      const audioUrl = await getOrSynthesizeAudioUrl(message);
+      if (
+        !isMountedRef.current ||
+        (expectedGeneration !== undefined && convGenerationRef.current !== expectedGeneration)
+      ) {
+        return;
+      }
+
+      stopAudioPlayback();
+      const audio = unlockedAudioRef.current || new Audio();
+      unlockedAudioRef.current = audio;
+      audio.muted = false;
+      audio.src = audioUrl;
+      audio.currentTime = 0;
+      audioElRef.current = audio;
+
+      setPlayingMsgId(message.id);
+      setAutoplayBlockedMsgId(null);
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          audio.onended = null;
+          audio.onerror = null;
+          if (playbackAbortRef.current === abortWaiter) {
+            playbackAbortRef.current = null;
+          }
+          if (audioElRef.current === audio) {
+            audioElRef.current = null;
+          }
+          if (isMountedRef.current) {
+            setPlayingMsgId((prev) => (prev === message.id ? null : prev));
+          }
+        };
+
+        const abortWaiter = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+
+        playbackAbortRef.current = abortWaiter;
+
+        audio.onended = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+
+        audio.onerror = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('Unable to play response audio in this browser.'));
+        };
+
+        audio
+          .play()
+          .then(() => {
+            if (settled) return;
+            playedMessageIdsRef.current.add(message.id);
+          })
+          .catch((err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (err instanceof DOMException && err.name === 'NotAllowedError') {
+              setAutoplayBlockedMsgId(message.id);
+              reject(new AutoplayBlockedError('Browser blocked automatic audio playback.'));
+            } else {
+              reject(
+                err instanceof Error
+                  ? err
+                  : new Error('Unable to play response audio.')
+              );
+            }
+          });
+      });
+    },
+    [getOrSynthesizeAudioUrl, stopAudioPlayback]
+  );
+
+  // Initialize live conversation controller once
+  if (!liveControllerRef.current) {
+    const requestMic = () =>
+      navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          autoGainControl: true,
+          noiseSuppression: true,
+        },
+      });
+
+    liveControllerRef.current = createLiveConversationController<MediaStream>({
+      playedMessageIds: playedMessageIdsRef.current,
+      greetingHandledSessions: greetingHandledSessionsRef.current,
+      unlockAudio: unlockAudioPlayback,
+      requestMicrophone: async () => {
+        if (
+          typeof window === 'undefined' ||
+          typeof navigator === 'undefined' ||
+          !navigator.mediaDevices ||
+          typeof navigator.mediaDevices.getUserMedia !== 'function'
+        ) {
+          throw new Error('Microphone access is unavailable in this browser.');
+        }
+        try {
+          return await requestMic();
+        } catch (err) {
+          throw new Error(formatMicrophoneError(err));
+        }
+      },
+      releaseMicrophone: (stream) => {
+        stream.getTracks().forEach((track) => track.stop());
+      },
+      createVad: async (handlers) => {
+        const vadInstance = await MicVAD.new({
+          baseAssetPath: '/vad/',
+          onnxWASMBasePath: '/vad/',
+          model: 'v5',
+          startOnLoad: false,
+          submitUserSpeechOnPause: false,
+          positiveSpeechThreshold: 0.6,
+          negativeSpeechThreshold: 0.4,
+          redemptionMs: 700,
+          preSpeechPadMs: 250,
+          minSpeechMs: 250,
+          getStream: async () => {
+            const initial = handlers.consumeInitialStream();
+            if (initial && initial.getTracks().some((t) => t.readyState === 'live')) {
+              return initial;
+            }
+            return requestMic();
+          },
+          pauseStream: async (stream) => {
+            stream.getTracks().forEach((track) => track.stop());
+          },
+          resumeStream: async () => requestMic(),
+          onSpeechStart: handlers.onSpeechStart,
+          onSpeechRealStart: handlers.onSpeechRealStart,
+          onSpeechEnd: handlers.onSpeechEnd,
+          onVADMisfire: handlers.onVADMisfire,
+        });
+
+        return {
+          start: () => vadInstance.start(),
+          pause: () => vadInstance.pause(),
+          destroy: () => vadInstance.destroy(),
+        };
+      },
+      transcribeAudio: (wavBlob, hint, conversationId) =>
+        api.transcribeAudio(wavBlob, hint, conversationId),
+      sendMessage: (conversationId, transcript) =>
+        api.sendMessage(conversationId, transcript),
+      playMessage: (msg) => playMessageAndWait(msg),
+      stopPlayback: stopAudioPlayback,
+      onStateChange: (snapshot) => {
+        if (isMountedRef.current) {
+          setLiveSnapshot(snapshot);
+        }
+      },
+      onSessionUpdate: (updatedSession) => {
+        if (isMountedRef.current) {
+          onSessionChangeRef.current(updatedSession);
+        }
+      },
+      onRequestCreated: (req) => {
+        if (isMountedRef.current) {
+          onRequestCreatedRef.current(req);
+        }
+      },
+    });
+  }
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -181,6 +498,7 @@ export function CustomerVoiceDeskView({
     return () => {
       isMountedRef.current = false;
       convGenerationRef.current += 1;
+      void liveControllerRef.current?.destroy();
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         try {
           mediaRecorderRef.current.stop();
@@ -192,6 +510,12 @@ export function CustomerVoiceDeskView({
       clearAudioCache();
     };
   }, [clearAudioCache, stopStreamTracks]);
+
+  // Keep live controller synchronized with session updates & clean up on session change or completion
+  useEffect(() => {
+    if (!session) return;
+    void liveControllerRef.current?.updateSessionContext(session, business);
+  }, [business, session]);
 
   // Reset active voice/transcript/greeting playback state whenever a new conversation starts
   useEffect(() => {
@@ -220,6 +544,7 @@ export function CustomerVoiceDeskView({
       setVoiceError(null);
       setErrorMsg(null);
       setEditingFields(false);
+      setMobileDetailsExpanded(false);
     }
     prevSessionIdRef.current = nextId;
   }, [session?.id, clearAudioCache, stopStreamTracks]);
@@ -282,143 +607,6 @@ export function CustomerVoiceDeskView({
     return prompts.slice(0, 5);
   }, [business]);
 
-  const getOrSynthesizeAudioUrl = useCallback(
-    async (msg: { id: string; content: string; language: SupportedLanguage }): Promise<string> => {
-      const cachedUrl = audioCacheRef.current.get(msg.id);
-      if (cachedUrl) {
-        return cachedUrl;
-      }
-
-      setSynthesizingMsgId(msg.id);
-      try {
-        const res = await api.synthesizeSpeech(msg.content, msg.language);
-        const blob = base64AudioToBlob(res.audioBase64, res.mimeType);
-        const url = URL.createObjectURL(blob);
-        audioCacheRef.current.set(msg.id, url);
-        return url;
-      } finally {
-        if (isMountedRef.current) {
-          setSynthesizingMsgId(null);
-        }
-      }
-    },
-    []
-  );
-
-  const playAudioUrl = useCallback(
-    async (msgId: string, audioUrl: string) => {
-      stopAudioPlayback();
-      const audio = new Audio(audioUrl);
-      audioElRef.current = audio;
-
-      audio.onended = () => {
-        if (isMountedRef.current) {
-          setPlayingMsgId(null);
-        }
-      };
-      audio.onerror = () => {
-        if (isMountedRef.current) {
-          setPlayingMsgId(null);
-          setVoiceError('Unable to play synthesized audio in this browser.');
-        }
-      };
-
-      try {
-        setPlayingMsgId(msgId);
-        setAutoplayBlockedMsgId(null);
-        await audio.play();
-        playedMessageIdsRef.current.add(msgId);
-      } catch (err) {
-        if (!isMountedRef.current) return;
-        setPlayingMsgId(null);
-        if (err instanceof DOMException && err.name === 'NotAllowedError') {
-          setAutoplayBlockedMsgId(msgId);
-        } else {
-          setVoiceError('Audio playback was blocked or failed. Click Listen to replay.');
-        }
-      }
-    },
-    [stopAudioPlayback]
-  );
-
-  const playGreetingAndWait = useCallback(
-    async (greeting: VoiceGreetingMessage, activeGeneration: number): Promise<void> => {
-      const audioUrl = await getOrSynthesizeAudioUrl(greeting);
-      if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) {
-        return;
-      }
-
-      stopAudioPlayback();
-      const audio = new Audio(audioUrl);
-      audioElRef.current = audio;
-      setPlayingMsgId(greeting.id);
-      setAutoplayBlockedMsgId(null);
-
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const cleanup = () => {
-          audio.onended = null;
-          audio.onerror = null;
-          if (greetingWaiterAbortRef.current === abortWaiter) {
-            greetingWaiterAbortRef.current = null;
-          }
-          if (audioElRef.current === audio) {
-            audioElRef.current = null;
-          }
-          if (isMountedRef.current) {
-            setPlayingMsgId((prev) => (prev === greeting.id ? null : prev));
-          }
-        };
-
-        const abortWaiter = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve();
-        };
-
-        greetingWaiterAbortRef.current = abortWaiter;
-
-        audio.onended = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve();
-        };
-
-        audio.onerror = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(new Error('Unable to play welcome message audio in this browser.'));
-        };
-
-        audio
-          .play()
-          .then(() => {
-            if (settled) return;
-            playedMessageIdsRef.current.add(greeting.id);
-          })
-          .catch((err) => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            if (err instanceof DOMException && err.name === 'NotAllowedError') {
-              setAutoplayBlockedMsgId(greeting.id);
-              reject(new Error('Browser blocked automatic welcome message playback.'));
-            } else {
-              reject(
-                err instanceof Error
-                  ? err
-                  : new Error('Unable to play welcome message audio.')
-              );
-            }
-          });
-      });
-    },
-    [getOrSynthesizeAudioUrl, stopAudioPlayback]
-  );
-
   const speakAssistantMessage = useCallback(
     async (msg: ChatMessage, forcePlay = false) => {
       if (!voiceStatus?.configured) return;
@@ -444,6 +632,46 @@ export function CustomerVoiceDeskView({
     [autoSpeak, getOrSynthesizeAudioUrl, playAudioUrl, playingMsgId, stopAudioPlayback, voiceStatus?.configured]
   );
 
+  const liveTurnBusy =
+    liveSnapshot.status === 'starting' ||
+    liveSnapshot.status === 'customer_speaking' ||
+    liveSnapshot.status === 'transcribing' ||
+    liveSnapshot.status === 'thinking' ||
+    liveSnapshot.status === 'assistant_speaking';
+
+  const handleStartLiveConversation = async () => {
+    if (
+      !session ||
+      !voiceStatus?.configured ||
+      sending ||
+      isRecording ||
+      isTranscribing ||
+      isPreparingVoice ||
+      isPlayingGreeting ||
+      liveSnapshot.active
+    ) {
+      return;
+    }
+
+    setVoiceError(null);
+    setErrorMsg(null);
+    setPendingTranscript(null);
+    setMobileServicesOpen(false);
+    await liveControllerRef.current?.start(session, business);
+  };
+
+  const handleEndLiveConversation = async () => {
+    await liveControllerRef.current?.stop();
+  };
+
+  const handleTogglePauseLiveConversation = async () => {
+    if (liveSnapshot.status === 'paused' || liveSnapshot.autoplayBlockedMessage) {
+      await liveControllerRef.current?.resume();
+    } else if (liveSnapshot.active) {
+      await liveControllerRef.current?.pause();
+    }
+  };
+
   const handleSend = async (
     textToSend: string,
     options?: {
@@ -459,10 +687,17 @@ export function CustomerVoiceDeskView({
       isTranscribing ||
       isRecording ||
       isPreparingVoice ||
-      isPlayingGreeting
+      isPlayingGreeting ||
+      liveTurnBusy
     ) {
       return;
     }
+
+    // Stop live mode cleanly when confirming/cancelling or starting a manual form workflow
+    if (liveSnapshot.active && (options?.action || options?.requestTypeId)) {
+      await liveControllerRef.current?.stop();
+    }
+
     setSending(true);
     setErrorMsg(null);
     setVoiceError(null);
@@ -481,13 +716,14 @@ export function CustomerVoiceDeskView({
         setInputText('');
       }
 
-      // Speak ONLY the latest assistant response in its actual detected language
-      const latestAssistant = [...res.session.messages]
-        .reverse()
-        .find((m) => m.role === 'assistant');
+      if (!liveSnapshot.active) {
+        const latestAssistant = [...res.session.messages]
+          .reverse()
+          .find((m) => m.role === 'assistant');
 
-      if (latestAssistant && voiceStatus?.configured && autoSpeak) {
-        speakAssistantMessage(latestAssistant, false).catch(() => {});
+        if (latestAssistant && voiceStatus?.configured && autoSpeak) {
+          speakAssistantMessage(latestAssistant, false).catch(() => {});
+        }
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
@@ -523,7 +759,8 @@ export function CustomerVoiceDeskView({
       isRecording ||
       isPreparingVoice ||
       isPlayingGreeting ||
-      isStartingVoiceRef.current
+      isStartingVoiceRef.current ||
+      liveSnapshot.active
     ) {
       return;
     }
@@ -543,6 +780,7 @@ export function CustomerVoiceDeskView({
       return;
     }
 
+    unlockAudioPlayback();
     isStartingVoiceRef.current = true;
     setIsPreparingVoice(true);
     stopAudioPlayback();
@@ -580,7 +818,7 @@ export function CustomerVoiceDeskView({
             recordTimerRef.current = null;
           }
         },
-        playGreeting: (greeting) => playGreetingAndWait(greeting, activeGeneration),
+        playGreeting: (greeting) => playMessageAndWait(greeting, activeGeneration),
         onPlayingGreetingChange: (playing) => {
           if (isMountedRef.current && convGenerationRef.current === activeGeneration) {
             setIsPlayingGreeting(playing);
@@ -709,17 +947,19 @@ export function CustomerVoiceDeskView({
   };
 
   const handleLanguageSwitch = async (lang: SupportedLanguage) => {
-    if (!session || sending || isRecording || session.language === lang) return;
+    if (!session || sending || isRecording || liveTurnBusy || session.language === lang) return;
     setSending(true);
     setErrorMsg(null);
     try {
       const res = await api.switchLanguage(session.id, lang);
       onSessionChange(res.session);
-      const latestAssistant = [...res.session.messages]
-        .reverse()
-        .find((m) => m.role === 'assistant');
-      if (latestAssistant && voiceStatus?.configured && autoSpeak) {
-        speakAssistantMessage(latestAssistant, false).catch(() => {});
+      if (!liveSnapshot.active) {
+        const latestAssistant = [...res.session.messages]
+          .reverse()
+          .find((m) => m.role === 'assistant');
+        if (latestAssistant && voiceStatus?.configured && autoSpeak) {
+          speakAssistantMessage(latestAssistant, false).catch(() => {});
+        }
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to switch language.');
@@ -729,7 +969,10 @@ export function CustomerVoiceDeskView({
   };
 
   const handleEscalate = async () => {
-    if (!session || sending || isRecording) return;
+    if (!session || sending || isRecording || liveTurnBusy) return;
+    if (liveSnapshot.active) {
+      await liveControllerRef.current?.stop();
+    }
     setSending(true);
     setErrorMsg(null);
     try {
@@ -757,6 +1000,7 @@ export function CustomerVoiceDeskView({
   const handleResetChat = async () => {
     convGenerationRef.current += 1;
     isStartingVoiceRef.current = false;
+    await liveControllerRef.current?.stop();
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       try {
         mediaRecorderRef.current.ondataavailable = null;
@@ -777,6 +1021,8 @@ export function CustomerVoiceDeskView({
     setPendingTranscript(null);
     setVoiceError(null);
     setErrorMsg(null);
+    setMobileDetailsExpanded(false);
+    setMobileServicesOpen(false);
     await onStartNewConversation(session?.language);
   };
 
@@ -784,6 +1030,7 @@ export function CustomerVoiceDeskView({
     if (!session) return;
     setDraftEdits({ ...session.collectedData });
     setEditingFields(true);
+    setMobileDetailsExpanded(true);
   };
 
   const handleSaveFieldEdits = async () => {
@@ -803,8 +1050,8 @@ export function CustomerVoiceDeskView({
 
   if (!session) {
     return (
-      <div className="max-w-[1360px] mx-auto px-4 sm:px-8 py-12">
-        <div className="bg-white border border-[#E6E1D6] rounded-xl p-8 text-center">
+      <div className={isCustomerMode ? 'p-4 flex-1 flex items-center justify-center' : 'max-w-[1360px] mx-auto px-4 sm:px-8 py-12'}>
+        <div className="bg-white border border-[#E6E1D6] rounded-xl p-8 text-center w-full max-w-md">
           <p className="text-sm text-[#4B5553]">Initializing Customer Voice Desk…</p>
         </div>
       </div>
@@ -813,7 +1060,676 @@ export function CustomerVoiceDeskView({
 
   const maxSec = voiceStatus?.maxRecordingSeconds || MAX_RECORDING_SECONDS;
   const voiceConfigured = Boolean(voiceStatus?.configured);
+  const combinedError = liveSnapshot.error || voiceError || errorMsg;
+  const completedRequiredCount = activeRequestType
+    ? activeRequestType.fields.filter((f) => f.required && Boolean(session.collectedData[f.key])).length
+    : 0;
+  const totalRequiredCount = activeRequestType
+    ? activeRequestType.fields.filter((f) => f.required).length
+    : 0;
+  const isTerminalState = session.state === 'submitted' || session.state === 'escalated';
 
+  const statusHelperText = liveSnapshot.autoplayBlockedMessage
+    ? liveSnapshot.notice || 'Browser paused audio playback. Tap Play & Resume to continue.'
+    : liveSnapshot.active || liveSnapshot.status === 'error'
+      ? liveSnapshot.notice ||
+        (liveSnapshot.status === 'starting'
+          ? 'Preparing microphone and welcome message…'
+          : liveSnapshot.status === 'listening'
+            ? 'Hands-free mic active — speak naturally'
+            : liveSnapshot.status === 'customer_speaking'
+              ? 'Hearing your voice… pause briefly when finished'
+              : liveSnapshot.status === 'transcribing'
+                ? 'Converting audio and transcribing…'
+                : liveSnapshot.status === 'thinking'
+                  ? 'Understanding request and preparing reply…'
+                  : liveSnapshot.status === 'assistant_speaking'
+                    ? 'Playing assistant reply… microphone paused'
+                    : liveSnapshot.status === 'paused'
+                      ? 'Live listening paused'
+                      : 'Voice turn interrupted — you can retry or type below')
+      : isPlayingGreeting
+        ? 'Playing welcome message… recording starts automatically once finished'
+        : isPreparingVoice
+          ? 'Requesting microphone permission…'
+          : isRecording
+            ? 'Recording… tap Stop when done (25s max)'
+            : isTranscribing
+              ? 'Converting to 16 kHz mono WAV & transcribing…'
+              : voiceConfigured
+                ? 'Tap Start Live Conversation for hands-free voice turns'
+                : 'Text input active below';
+
+  const inputPlaceholder =
+    session.language === 'hi'
+      ? 'यहाँ लिखें (हिन्दी, मराठी, English, Hinglish)…'
+      : session.language === 'mr'
+        ? 'येथे टाइप करा (मराठी, English, हिन्दी)…'
+        : session.language === 'hinglish'
+          ? 'Yahan type karein (English, Hindi, Marathi)…'
+          : 'Type a message…';
+
+  // ============================================================================
+  // PART B — MOBILE CUSTOMER MODE (?mode=customer)
+  // ============================================================================
+  if (isCustomerMode) {
+    const showMobileRequestSummary =
+      Boolean(activeRequestType && session.state !== 'idle') || session.state === 'escalated';
+    const showDetailsContent =
+      editingFields || mobileDetailsExpanded || session.state === 'awaiting_confirmation';
+
+    return (
+      <div className="flex-1 min-h-0 flex flex-col w-full max-w-2xl mx-auto bg-[#FAF8F4] overflow-hidden">
+        {/* Compact Mobile Customer Header */}
+        <header className="shrink-0 bg-white border-b border-[#E6E1D6] px-3.5 py-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="min-w-0 flex-1">
+              <h1 className="text-base font-semibold tracking-tight text-[#161B1A] truncate">
+                {business.name}
+              </h1>
+              <p className="text-[11px] text-[#727B78] truncate">{business.category}</p>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {voiceConfigured && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (autoSpeak) stopAudioPlayback();
+                    setAutoSpeak((v) => !v);
+                  }}
+                  aria-label={autoSpeak ? 'Mute auto-speak' : 'Enable auto-speak'}
+                  title={autoSpeak ? 'Auto-Speak On' : 'Auto-Speak Off'}
+                  className="inline-flex items-center justify-center min-w-[40px] min-h-[40px] rounded-lg border border-[#E6E1D6] bg-[#FAF8F4] text-[#4B5553] hover:text-[#0F766E] cursor-pointer"
+                >
+                  {autoSpeak ? (
+                    <Volume2 className="w-4 h-4 text-[#0F766E]" aria-hidden="true" />
+                  ) : (
+                    <VolumeX className="w-4 h-4" aria-hidden="true" />
+                  )}
+                </button>
+              )}
+
+              {business.escalationRules.allowCustomerEscalation && session.state !== 'escalated' && (
+                <button
+                  type="button"
+                  disabled={sending || isRecording || liveTurnBusy}
+                  onClick={handleEscalate}
+                  className="inline-flex items-center gap-1 min-h-[40px] px-2.5 text-xs font-medium text-[#161B1A] bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg disabled:opacity-45 whitespace-nowrap cursor-pointer"
+                >
+                  <PhoneForwarded className="w-3.5 h-3.5 text-[#0F766E]" aria-hidden="true" />
+                  <span>Help</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleResetChat}
+                className="inline-flex items-center gap-1 min-h-[40px] px-2.5 text-xs font-medium text-[#0F766E] bg-[#F0FDFA] border border-[#CCFBF1] rounded-lg whitespace-nowrap cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Reset</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Compact Language Switcher + Optional Services Drawer Toggle */}
+          <div className="flex items-center gap-2 min-w-0">
+            <div
+              role="group"
+              aria-label="Conversation language"
+              className="flex-1 min-w-0 grid grid-flow-col auto-cols-fr gap-1 p-1 bg-[#F3EFE7] border border-[#E6E1D6] rounded-lg"
+            >
+              {business.supportedLanguages.map((lang) => {
+                const active = session.language === lang;
+                return (
+                  <button
+                    key={lang}
+                    type="button"
+                    disabled={sending || isRecording || liveTurnBusy}
+                    onClick={() => handleLanguageSwitch(lang)}
+                    className={`min-h-[36px] px-1.5 py-1 text-xs font-medium rounded-md transition-colors truncate cursor-pointer ${
+                      active
+                        ? 'bg-white text-[#0F766E] shadow-xs'
+                        : 'text-[#4B5553] hover:text-[#161B1A]'
+                    }`}
+                  >
+                    {LANGUAGE_LABELS[lang]}
+                  </button>
+                );
+              })}
+            </div>
+
+            {session.state === 'idle' && (
+              <button
+                type="button"
+                onClick={() => setMobileServicesOpen((v) => !v)}
+                className="min-h-[44px] px-2.5 text-xs font-medium text-[#4B5553] bg-white border border-[#E6E1D6] rounded-lg shrink-0 cursor-pointer"
+              >
+                {mobileServicesOpen ? 'Hide' : 'Services'}
+              </button>
+            )}
+          </div>
+
+          {mobileServicesOpen && session.state === 'idle' && (
+            <div className="pt-2 border-t border-[#E6E1D6] max-h-52 overflow-y-auto space-y-2">
+              <p className="text-[11px] font-medium text-[#727B78]">
+                Tap a workflow to start, or ask by voice below
+              </p>
+              <div className="grid grid-cols-1 gap-1.5">
+                {business.requestTypes.map((rt) => (
+                  <button
+                    key={rt.id}
+                    type="button"
+                    disabled={sending || isRecording || isTranscribing || liveTurnBusy}
+                    onClick={() => {
+                      setMobileServicesOpen(false);
+                      void handleSend(`I would like to start ${rt.name}`, { requestTypeId: rt.id });
+                    }}
+                    className="w-full text-left px-3 py-2.5 min-h-[44px] bg-[#FAF8F4] border border-[#E6E1D6] rounded-lg flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="text-xs font-medium text-[#161B1A] truncate">{rt.name}</span>
+                    <span className="text-xs font-medium text-[#0F766E] shrink-0">Start</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </header>
+
+        {/* Compact Request Progress / Confirmation Summary (Visible when workflow active or terminal) */}
+        {showMobileRequestSummary && (
+          <div
+            className={`shrink-0 border-b px-3.5 py-2.5 ${
+              session.state === 'awaiting_confirmation'
+                ? 'bg-[#F0FDFA] border-[#CCFBF1]'
+                : session.state === 'escalated'
+                  ? 'bg-[#FEF2F2] border-[#FECACA]'
+                  : 'bg-white border-[#E6E1D6]'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold text-[#161B1A] truncate">
+                  {session.state === 'escalated'
+                    ? 'Human Assistance Requested'
+                    : session.state === 'submitted'
+                      ? `Submitted · ${session.linkedRequestId}`
+                      : session.state === 'awaiting_confirmation'
+                        ? `Confirm ${activeRequestType?.name || 'Request'}`
+                        : `${activeRequestType?.name || 'Request'} · ${completedRequiredCount}/${totalRequiredCount} required`}
+                </p>
+                {session.state === 'escalated' && (
+                  <p className="text-[11px] text-[#991B1B] truncate">
+                    {business.escalationRules.callbackSlaText} · Ref {session.linkedRequestId}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {activeRequestType &&
+                  (session.state === 'collecting_fields' || session.state === 'awaiting_confirmation') &&
+                  !editingFields && (
+                    <button
+                      type="button"
+                      onClick={handleOpenEditFields}
+                      className="inline-flex items-center gap-1 min-h-[36px] px-2 text-xs font-medium text-[#0F766E] cursor-pointer"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Edit</span>
+                    </button>
+                  )}
+                {activeRequestType && session.state !== 'escalated' && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileDetailsExpanded((v) => !v)}
+                    className="inline-flex items-center gap-1 min-h-[36px] px-2 text-xs font-medium text-[#4B5553] cursor-pointer"
+                  >
+                    <span>{showDetailsContent ? 'Hide' : 'Details'}</span>
+                    {showDetailsContent ? (
+                      <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activeRequestType && showDetailsContent && session.state !== 'escalated' && (
+              <div className="mt-2 pt-2 border-t border-[#E6E1D6]/80 max-h-48 overflow-y-auto">
+                {editingFields ? (
+                  <div className="space-y-2.5">
+                    {activeRequestType.fields.map((field) => (
+                      <div key={field.key}>
+                        <label className="block text-[11px] font-medium text-[#161B1A] mb-1">
+                          {field.label} ({field.required ? 'Required' : 'Optional'})
+                        </label>
+                        {field.type === 'select' && field.options.length > 0 ? (
+                          <select
+                            value={draftEdits[field.key] || ''}
+                            onChange={(e) =>
+                              setDraftEdits((prev) => ({ ...prev, [field.key]: e.target.value }))
+                            }
+                            className="w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border border-[#E6E1D6] rounded-lg text-[#161B1A]"
+                          >
+                            <option value="">Select…</option>
+                            {field.options.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            value={draftEdits[field.key] || ''}
+                            onChange={(e) =>
+                              setDraftEdits((prev) => ({ ...prev, [field.key]: e.target.value }))
+                            }
+                            placeholder={field.placeholder}
+                            className="w-full min-h-[40px] px-3 py-1.5 text-sm bg-white border border-[#E6E1D6] rounded-lg text-[#161B1A]"
+                          />
+                        )}
+                      </div>
+                    ))}
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setEditingFields(false)}
+                        className="min-h-[40px] px-3 text-xs font-medium text-[#4B5553] bg-white border border-[#E6E1D6] rounded-lg cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={handleSaveFieldEdits}
+                        className="min-h-[40px] px-3.5 text-xs font-medium text-white bg-[#0F766E] rounded-lg cursor-pointer"
+                      >
+                        Save Details
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
+                    {activeRequestType.fields.map((field) => {
+                      const val = session.collectedData[field.key];
+                      const needsAddressDetail = session.pendingAddressDetailKey === field.key;
+                      return (
+                        <div key={field.key} className="flex items-baseline justify-between gap-2 py-0.5">
+                          <dt className="text-[#4B5553] shrink-0">{field.label}:</dt>
+                          <dd
+                            className={`font-medium text-right truncate ${
+                              needsAddressDetail
+                                ? 'text-[#B45309]'
+                                : val
+                                  ? 'text-[#161B1A]'
+                                  : 'text-[#727B78]'
+                            }`}
+                          >
+                            {val
+                              ? needsAddressDetail
+                                ? `${val} (Needs flat/landmark)`
+                                : val
+                              : 'Pending'}
+                          </dd>
+                        </div>
+                      );
+                    })}
+                  </dl>
+                )}
+              </div>
+            )}
+
+            {session.state === 'awaiting_confirmation' && !editingFields && (
+              <div className="mt-2.5 flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={sending || isRecording || liveTurnBusy}
+                  onClick={() => handleSend('Cancel', { action: 'cancel' })}
+                  className="min-h-[44px] px-3.5 text-xs font-medium text-[#4B5553] bg-white border border-[#E6E1D6] rounded-lg shrink-0 cursor-pointer"
+                >
+                  Cancel Draft
+                </button>
+                <button
+                  type="button"
+                  disabled={sending || isRecording || liveTurnBusy}
+                  onClick={() => handleSend('Confirm', { action: 'confirm' })}
+                  className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg cursor-pointer"
+                >
+                  <Check className="w-4 h-4" aria-hidden="true" />
+                  <span>Confirm & Submit</span>
+                </button>
+              </div>
+            )}
+
+            {isTerminalState && (
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#15803D]">
+                  <UserCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{session.state === 'submitted' ? 'Saved for front desk' : 'Callback queued'}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetChat}
+                  className="min-h-[40px] px-3 text-xs font-medium text-[#0F766E] bg-white border border-[#CCFBF1] rounded-lg cursor-pointer"
+                >
+                  New Conversation
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Voice Unconfigured Notice */}
+        {voiceStatusLoaded && !voiceConfigured && (
+          <div className="shrink-0 px-3.5 py-2 bg-[#FFFBEB] border-b border-[#FDE68A] text-[11px] text-[#92400E]">
+            Voice audio unavailable (<span className="font-mono">SARVAM_API_KEY</span> unset). Text chat works normally.
+          </div>
+        )}
+
+        {/* Scrollable Conversation Thread */}
+        <div
+          aria-label="Customer conversation messages"
+          className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3.5 space-y-3"
+        >
+          {session.messages.map((msg) => {
+            const isCustomer = msg.role === 'customer';
+            const isOwner = msg.role === 'owner';
+            const isAssistant = msg.role === 'assistant';
+            const isPlaying = playingMsgId === msg.id;
+            const isSynthesizing = synthesizingMsgId === msg.id;
+            const isAutoplayBlocked = autoplayBlockedMsgId === msg.id;
+
+            return (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${isCustomer ? 'items-end' : 'items-start'}`}
+              >
+                <div
+                  className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-line break-words ${
+                    isCustomer
+                      ? 'bg-[#F0FDFA] border border-[#CCFBF1] text-[#161B1A]'
+                      : isOwner
+                        ? 'bg-[#FFFBEB] border border-[#FDE68A] text-[#161B1A]'
+                        : 'bg-white border border-[#E6E1D6] text-[#161B1A]'
+                  }`}
+                >
+                  {msg.content}
+                </div>
+                <div className="mt-1 px-1 text-[11px] text-[#727B78] flex flex-wrap items-center gap-1.5 tabular-nums">
+                  <span>{isCustomer ? 'You' : isOwner ? 'Owner' : 'Front Desk'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatTime(msg.timestamp)}</span>
+                  {isAssistant && voiceConfigured && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        disabled={isSynthesizing}
+                        onClick={() => speakAssistantMessage(msg, true)}
+                        className="inline-flex items-center gap-1 py-1 px-1.5 font-medium text-[#0F766E] hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        {isSynthesizing ? (
+                          <>
+                            <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                            <span>Loading…</span>
+                          </>
+                        ) : isPlaying ? (
+                          <>
+                            <Square className="w-3 h-3" aria-hidden="true" />
+                            <span>Stop</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3 h-3" aria-hidden="true" />
+                            <span>{isAutoplayBlocked ? 'Tap to Listen' : 'Listen'}</span>
+                          </>
+                        )}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          <div ref={scrollEndRef} />
+        </div>
+
+        {/* Autoplay Blocked Recovery Banner */}
+        {liveSnapshot.autoplayBlockedMessage && (
+          <div className="shrink-0 px-3.5 py-2.5 bg-[#FFFBEB] border-t border-[#FDE68A] flex items-center justify-between gap-2">
+            <span className="text-xs text-[#92400E] font-medium">
+              Audio paused by browser autoplay setting.
+            </span>
+            <button
+              type="button"
+              onClick={handleTogglePauseLiveConversation}
+              className="min-h-[40px] px-3 text-xs font-semibold text-white bg-[#0F766E] rounded-lg shrink-0 cursor-pointer"
+            >
+              Play Response &amp; Resume
+            </button>
+          </div>
+        )}
+
+        {/* Push-to-Talk Transcript Review Panel */}
+        {pendingTranscript && !liveSnapshot.active && (
+          <div className="shrink-0 px-3.5 py-3 bg-[#F0FDFA] border-t border-[#CCFBF1] space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-[#115E59]">Review &amp; Send</span>
+              <span className="text-[#4B5553] tabular-nums">
+                {LANGUAGE_LABELS[pendingTranscript.detectedLanguage]} · {pendingTranscript.durationSeconds}s
+              </span>
+            </div>
+            <textarea
+              rows={2}
+              value={pendingTranscript.text}
+              onChange={(e) =>
+                setPendingTranscript((prev) =>
+                  prev ? { ...prev, text: e.target.value } : null
+                )
+              }
+              disabled={sending}
+              className="w-full px-3 py-2 text-sm bg-white border border-[#CCFBF1] rounded-lg text-[#161B1A]"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => setPendingTranscript(null)}
+                className="min-h-[44px] px-3 text-xs font-medium text-[#4B5553] bg-white border border-[#E6E1D6] rounded-lg cursor-pointer"
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                disabled={sending || !pendingTranscript.text.trim()}
+                onClick={() => handleSend(pendingTranscript.text, { fromVoice: true })}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-[#0F766E] rounded-lg cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{sending ? 'Sending…' : 'Send'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Error Banner */}
+        {combinedError && (
+          <div className="shrink-0 px-3.5 py-2 bg-[#FEF2F2] border-t border-[#FECACA] text-xs text-[#B91C1C] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="break-words">{combinedError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setVoiceError(null);
+                setErrorMsg(null);
+              }}
+              className="min-h-[36px] px-2 text-[11px] font-medium underline shrink-0 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Bottom Thumb-Zone Controls & Text Fallback */}
+        <div className="shrink-0 bg-white border-t border-[#E6E1D6] px-3.5 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] space-y-2">
+          {/* Live Status Indicator */}
+          <div className="flex items-center justify-between gap-2 text-xs min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {liveSnapshot.status === 'transcribing' ||
+              liveSnapshot.status === 'thinking' ||
+              liveSnapshot.status === 'starting' ||
+              isTranscribing ||
+              isPreparingVoice ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0F766E] shrink-0" aria-hidden="true" />
+              ) : liveSnapshot.status === 'assistant_speaking' || isPlayingGreeting ? (
+                <Volume2 className="w-3.5 h-3.5 text-[#0F766E] shrink-0" aria-hidden="true" />
+              ) : (
+                <Radio
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    liveSnapshot.active ? 'text-[#0F766E]' : 'text-[#727B78]'
+                  }`}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="font-semibold text-[#161B1A] shrink-0">
+                {isRecording
+                  ? 'Push-to-Talk Recording'
+                  : isTranscribing
+                    ? 'Transcribing'
+                    : isPlayingGreeting
+                      ? 'Assistant Speaking'
+                      : LIVE_STATUS_LABELS[liveSnapshot.status]}
+              </span>
+            </div>
+            <span className="text-[11px] text-[#727B78] truncate text-right">
+              {statusHelperText}
+            </span>
+          </div>
+
+          {/* Primary Voice Action Row */}
+          <div className="flex items-center gap-2">
+            {liveSnapshot.active ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleEndLiveConversation}
+                  className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-xl cursor-pointer"
+                >
+                  <Square className="w-4 h-4" aria-hidden="true" />
+                  <span>End Conversation</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTogglePauseLiveConversation}
+                  className="min-h-[48px] inline-flex items-center justify-center gap-1.5 px-3.5 text-xs font-medium text-[#161B1A] bg-[#FAF8F4] border border-[#E6E1D6] rounded-xl shrink-0 cursor-pointer"
+                >
+                  {liveSnapshot.status === 'paused' ? (
+                    <>
+                      <Play className="w-4 h-4 text-[#0F766E]" aria-hidden="true" />
+                      <span>Resume</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-4 h-4" aria-hidden="true" />
+                      <span>Pause</span>
+                    </>
+                  )}
+                </button>
+              </>
+            ) : isRecording ? (
+              <button
+                type="button"
+                onClick={stopRecording}
+                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-xl cursor-pointer"
+              >
+                <Square className="w-4 h-4" aria-hidden="true" />
+                <span>Stop Recording</span>
+                <span className="font-mono text-xs tabular-nums">
+                  {formatTimer(recordingSeconds)} / {formatTimer(maxSec)}
+                </span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={
+                    !voiceConfigured ||
+                    sending ||
+                    isTranscribing ||
+                    isPreparingVoice ||
+                    isPlayingGreeting ||
+                    isTerminalState
+                  }
+                  onClick={handleStartLiveConversation}
+                  className="flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-45 rounded-xl cursor-pointer"
+                >
+                  <Mic className="w-4 h-4" aria-hidden="true" />
+                  <span>
+                    {voiceConfigured ? 'Start Live Conversation' : 'Voice Unconfigured'}
+                  </span>
+                </button>
+
+                {voiceConfigured && (
+                  <button
+                    type="button"
+                    disabled={
+                      sending ||
+                      isTranscribing ||
+                      isPreparingVoice ||
+                      isPlayingGreeting ||
+                      isTerminalState
+                    }
+                    onClick={startRecording}
+                    aria-label="Tap to speak (push to talk)"
+                    className="min-h-[48px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium text-[#161B1A] bg-[#FAF8F4] border border-[#E6E1D6] hover:border-[#0F766E] disabled:opacity-45 rounded-xl shrink-0 cursor-pointer"
+                  >
+                    <Mic className="w-3.5 h-3.5 text-[#0F766E]" aria-hidden="true" />
+                    <span>Tap to Speak</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Unobtrusive Text Fallback */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSend(inputText);
+            }}
+            className="flex items-center gap-2 min-w-0"
+          >
+            <input
+              type="text"
+              value={inputText}
+              onChange={(e) => setInputText(e.target.value)}
+              disabled={sending || isRecording || isTranscribing || liveTurnBusy}
+              placeholder={inputPlaceholder}
+              className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 text-sm bg-[#FAF8F4] border border-[#E6E1D6] rounded-xl text-[#161B1A] placeholder:text-[#727B78] focus:outline-none focus:border-[#0F766E]"
+            />
+            <button
+              type="submit"
+              disabled={sending || isRecording || isTranscribing || liveTurnBusy || !inputText.trim()}
+              aria-label="Send text message"
+              className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 text-sm font-medium text-[#161B1A] bg-[#FAF8F4] border border-[#E6E1D6] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-45 rounded-xl shrink-0 cursor-pointer"
+            >
+              <Send className="w-4 h-4" aria-hidden="true" />
+              <span>Send</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // ============================================================================
+  // DEFAULT DESKTOP WORKSPACE VIEW
+  // ============================================================================
   return (
     <div className="max-w-[1360px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
       {/* Context Bar */}
@@ -848,7 +1764,7 @@ export function CustomerVoiceDeskView({
                 <button
                   key={lang}
                   type="button"
-                  disabled={sending || isRecording}
+                  disabled={sending || isRecording || liveTurnBusy}
                   onClick={() => handleLanguageSwitch(lang)}
                   className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
@@ -865,7 +1781,7 @@ export function CustomerVoiceDeskView({
           {business.escalationRules.allowCustomerEscalation && session.state !== 'escalated' && (
             <button
               type="button"
-              disabled={sending || isRecording}
+              disabled={sending || isRecording || liveTurnBusy}
               onClick={handleEscalate}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#0F766E] hover:text-[#0F766E] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -890,6 +1806,14 @@ export function CustomerVoiceDeskView({
               <span className="font-medium text-[#161B1A]">Customer Voice Desk</span>
               <span aria-hidden="true">·</span>
               <span>Language: {LANGUAGE_LABELS[session.language]}</span>
+              {(liveSnapshot.active || liveSnapshot.status === 'error') && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-medium text-[#0F766E]">
+                    Live: {LIVE_STATUS_LABELS[liveSnapshot.status]}
+                  </span>
+                </>
+              )}
               {voiceStatusLoaded && !voiceConfigured && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -941,14 +1865,14 @@ export function CustomerVoiceDeskView({
             </div>
           )}
 
-          {/* Quick-Start Sample Prompts */}
+          {/* Quick-Start Sample Prompts (Desktop Only) */}
           <div className="px-5 py-3 bg-[#FAF8F4] border-b border-[#E6E1D6] flex flex-wrap items-center gap-2">
             <span className="text-xs text-[#727B78] mr-1">Try:</span>
             {dynamicQuickPrompts.map((p) => (
               <button
                 key={p.label}
                 type="button"
-                disabled={sending || isRecording || isTranscribing}
+                disabled={sending || isRecording || isTranscribing || liveTurnBusy}
                 onClick={() => handleSend(p.text)}
                 className="px-2.5 py-1 text-xs text-[#161B1A] bg-white border border-[#E6E1D6] hover:border-[#0F766E] hover:text-[#0F766E] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
@@ -1036,7 +1960,7 @@ export function CustomerVoiceDeskView({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={sending || isRecording}
+                  disabled={sending || isRecording || liveTurnBusy}
                   onClick={() => handleSend('Cancel', { action: 'cancel' })}
                   className="px-3 py-1.5 text-xs font-medium text-[#4B5553] bg-white border border-[#E6E1D6] hover:text-[#161B1A] rounded-lg cursor-pointer"
                 >
@@ -1044,23 +1968,39 @@ export function CustomerVoiceDeskView({
                 </button>
                 <button
                   type="button"
-                  disabled={sending || isRecording}
+                  disabled={sending || isRecording || liveTurnBusy}
                   onClick={() => handleSend('Confirm', { action: 'confirm' })}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg cursor-pointer"
                 >
                   <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                  Confirm & Submit
+                  Confirm &amp; Submit
                 </button>
               </div>
             </div>
           )}
 
-          {/* Transcript Review & Correction Panel */}
-          {pendingTranscript && (
+          {/* Autoplay Blocked Recovery Banner for Live Mode */}
+          {liveSnapshot.autoplayBlockedMessage && (
+            <div className="px-5 py-3 bg-[#FFFBEB] border-t border-[#FDE68A] flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs font-medium text-[#92400E]">
+                Browser blocked audio playback during live mode.
+              </p>
+              <button
+                type="button"
+                onClick={handleTogglePauseLiveConversation}
+                className="px-3.5 py-1.5 text-xs font-medium text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg cursor-pointer"
+              >
+                Play Response &amp; Resume
+              </button>
+            </div>
+          )}
+
+          {/* Transcript Review & Correction Panel (Push-to-Talk Fallback) */}
+          {pendingTranscript && !liveSnapshot.active && (
             <div className="px-5 py-4 bg-[#F0FDFA] border-t border-[#CCFBF1] space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-[#115E59]">
-                  Review & Edit Transcript Before Sending
+                  Review &amp; Edit Transcript Before Sending
                 </span>
                 <span className="text-[#4B5553] tabular-nums">
                   Detected: {LANGUAGE_LABELS[pendingTranscript.detectedLanguage]} ·{' '}
@@ -1086,7 +2026,7 @@ export function CustomerVoiceDeskView({
                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#4B5553] bg-white border border-[#E6E1D6] hover:text-[#161B1A] rounded-lg cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                  Discard & Re-record
+                  Discard &amp; Re-record
                 </button>
                 <button
                   type="button"
@@ -1102,11 +2042,11 @@ export function CustomerVoiceDeskView({
           )}
 
           {/* Voice / API Error Banner */}
-          {(voiceError || errorMsg) && (
+          {combinedError && (
             <div className="px-5 py-2.5 bg-[#FEF2F2] border-t border-[#FECACA] text-xs text-[#B91C1C] flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>{voiceError || errorMsg}</span>
+                <span>{combinedError}</span>
               </div>
               <button
                 type="button"
@@ -1125,63 +2065,110 @@ export function CustomerVoiceDeskView({
           <div className="p-4 border-t border-[#E6E1D6] space-y-3">
             {/* Primary Voice Capture Bar */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              {isRecording ? (
-                <button
-                  type="button"
-                  onClick={stopRecording}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg transition-colors cursor-pointer"
-                >
-                  <Square className="w-4 h-4" aria-hidden="true" />
-                  <span>Stop Recording</span>
-                  <span className="font-mono text-xs tabular-nums ml-1">
-                    {formatTimer(recordingSeconds)} / {formatTimer(maxSec)}
-                  </span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!voiceConfigured || sending || isTranscribing || isPreparingVoice || isPlayingGreeting}
-                  onClick={startRecording}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
-                >
-                  {isPlayingGreeting ? (
-                    <>
-                      <Volume2 className="w-4 h-4 animate-pulse" aria-hidden="true" />
-                      <span>Playing welcome message...</span>
-                    </>
-                  ) : isPreparingVoice ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                      <span>Starting microphone...</span>
-                    </>
-                  ) : isTranscribing ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                      <span>Transcribing with Sarvam…</span>
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="w-4 h-4" aria-hidden="true" />
+              <div className="flex flex-wrap items-center gap-2">
+                {liveSnapshot.active ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleEndLiveConversation}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg transition-colors cursor-pointer"
+                    >
+                      <Square className="w-4 h-4" aria-hidden="true" />
+                      <span>End Conversation</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleTogglePauseLiveConversation}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-sm font-medium text-[#161B1A] bg-[#FAF8F4] border border-[#E6E1D6] hover:border-[#0F766E] rounded-lg transition-colors cursor-pointer"
+                    >
+                      {liveSnapshot.status === 'paused' ? (
+                        <>
+                          <Play className="w-4 h-4 text-[#0F766E]" aria-hidden="true" />
+                          <span>Resume</span>
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="w-4 h-4" aria-hidden="true" />
+                          <span>Pause</span>
+                        </>
+                      )}
+                    </button>
+                  </>
+                ) : isRecording ? (
+                  <button
+                    type="button"
+                    onClick={stopRecording}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg transition-colors cursor-pointer"
+                  >
+                    <Square className="w-4 h-4" aria-hidden="true" />
+                    <span>Stop Recording</span>
+                    <span className="font-mono text-xs tabular-nums ml-1">
+                      {formatTimer(recordingSeconds)} / {formatTimer(maxSec)}
+                    </span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={
+                        !voiceConfigured ||
+                        sending ||
+                        isTranscribing ||
+                        isPreparingVoice ||
+                        isPlayingGreeting ||
+                        isTerminalState
+                      }
+                      onClick={handleStartLiveConversation}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <Radio className="w-4 h-4" aria-hidden="true" />
                       <span>
-                        {voiceConfigured ? 'Start Voice Input' : 'Voice Unconfigured'}
+                        {voiceConfigured ? 'Start Live Conversation' : 'Voice Unconfigured'}
                       </span>
-                    </>
-                  )}
-                </button>
-              )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        !voiceConfigured ||
+                        sending ||
+                        isTranscribing ||
+                        isPreparingVoice ||
+                        isPlayingGreeting
+                      }
+                      onClick={startRecording}
+                      className="inline-flex items-center gap-2 px-3.5 py-2.5 text-sm font-medium text-[#161B1A] bg-[#FAF8F4] border border-[#E6E1D6] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-45 rounded-lg transition-colors cursor-pointer"
+                    >
+                      {isPlayingGreeting ? (
+                        <>
+                          <Volume2 className="w-4 h-4 animate-pulse" aria-hidden="true" />
+                          <span>Playing welcome message...</span>
+                        </>
+                      ) : isPreparingVoice ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                          <span>Starting microphone...</span>
+                        </>
+                      ) : isTranscribing ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                          <span>Transcribing with Sarvam…</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="w-4 h-4" aria-hidden="true" />
+                          <span>Start Voice Input</span>
+                        </>
+                      )}
+                    </button>
+                  </>
+                )}
+              </div>
 
               <span className="text-xs text-[#727B78] tabular-nums">
-                {isPlayingGreeting
-                  ? 'Playing welcome message… recording starts automatically once finished'
-                  : isPreparingVoice
-                    ? 'Requesting microphone permission…'
-                    : isRecording
-                      ? 'Listening… speak in English, Hindi, Hinglish, or Marathi (25s max)'
-                      : isTranscribing
-                        ? 'Converting to 16 kHz mono WAV & transcribing…'
-                        : voiceConfigured
-                          ? `Turn-based push-to-talk · ${maxSec}s max · Transcript reviewed before send`
-                          : 'Text input active below'}
+                {liveSnapshot.active
+                  ? `${LIVE_STATUS_LABELS[liveSnapshot.status]} · ${statusHelperText}`
+                  : statusHelperText}
               </span>
             </div>
 
@@ -1189,7 +2176,7 @@ export function CustomerVoiceDeskView({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                handleSend(inputText);
+                void handleSend(inputText);
               }}
               className="flex items-center gap-2.5"
             >
@@ -1197,7 +2184,7 @@ export function CustomerVoiceDeskView({
                 type="text"
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                disabled={sending || isRecording || isTranscribing}
+                disabled={sending || isRecording || isTranscribing || liveTurnBusy}
                 placeholder={
                   session.language === 'hi'
                     ? 'या यहाँ टाइप करें (हिन्दी, मराठी, English, या Hinglish)…'
@@ -1212,7 +2199,7 @@ export function CustomerVoiceDeskView({
 
               <button
                 type="submit"
-                disabled={sending || isRecording || isTranscribing || !inputText.trim()}
+                disabled={sending || isRecording || isTranscribing || liveTurnBusy || !inputText.trim()}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-[#161B1A] bg-[#FAF8F4] border border-[#E6E1D6] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-45 rounded-lg transition-colors shrink-0 cursor-pointer"
               >
                 <Send className="w-4 h-4" aria-hidden="true" />
@@ -1269,7 +2256,7 @@ export function CustomerVoiceDeskView({
                   <button
                     key={rt.id}
                     type="button"
-                    disabled={sending || isRecording || isTranscribing}
+                    disabled={sending || isRecording || isTranscribing || liveTurnBusy}
                     onClick={() =>
                       handleSend(`I would like to start ${rt.name}`, { requestTypeId: rt.id })
                     }
@@ -1442,7 +2429,7 @@ export function CustomerVoiceDeskView({
           {/* Configured Business Info Reference (Services & Hours) */}
           <div className="bg-white border border-[#E6E1D6] rounded-xl p-6 space-y-5">
             <div>
-              <h3 className="text-sm font-semibold text-[#161B1A]">Services & Fees</h3>
+              <h3 className="text-sm font-semibold text-[#161B1A]">Services &amp; Fees</h3>
               <ul className="mt-3 divide-y divide-[#E6E1D6]">
                 {business.services.map((srv) => (
                   <li key={srv.id} className="py-2.5 flex items-start justify-between gap-4">

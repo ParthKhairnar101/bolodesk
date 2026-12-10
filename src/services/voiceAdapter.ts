@@ -84,7 +84,14 @@ export function formatMicrophoneError(err: unknown): string {
   return 'Unable to access the microphone. Please use text input below.';
 }
 
-function encodeMono16BitWav(samples: Float32Array, sampleRate: number): ArrayBuffer {
+export const MAX_WAV_BYTES = 2 * 1024 * 1024;
+export const MAX_VAD_SEGMENT_SECONDS = 28;
+export const MIN_VAD_SEGMENT_SECONDS = 0.25;
+
+export function encodeMono16BitWav(
+  samples: Float32Array,
+  sampleRate = TARGET_SAMPLE_RATE
+): ArrayBuffer {
   const numChannels = 1;
   const bitsPerSample = 16;
   const blockAlign = (numChannels * bitsPerSample) / 8;
@@ -121,6 +128,78 @@ function encodeMono16BitWav(samples: Float32Array, sampleRate: number): ArrayBuf
   }
 
   return buffer;
+}
+
+export class VadAudioSegmentError extends Error {
+  readonly code: 'empty' | 'too_short' | 'silent' | 'too_long' | 'invalid_size';
+
+  constructor(
+    code: 'empty' | 'too_short' | 'silent' | 'too_long' | 'invalid_size',
+    message: string
+  ) {
+    super(message);
+    this.name = 'VadAudioSegmentError';
+    this.code = code;
+  }
+}
+
+/**
+ * Converts a 16 kHz mono Float32Array speech segment from @ricky0123/vad-web directly
+ * into a 16 kHz mono 16-bit PCM WAV Blob without extra resampling.
+ */
+export function convertFloat32ToMono16kWav(
+  samples: Float32Array,
+  sampleRate = TARGET_SAMPLE_RATE
+): RecordedWavResult {
+  if (!samples || samples.length === 0) {
+    throw new VadAudioSegmentError('empty', 'Speech segment was empty.');
+  }
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+    throw new VadAudioSegmentError('invalid_size', 'Invalid audio sample rate.');
+  }
+
+  const durationSeconds = samples.length / sampleRate;
+  if (!Number.isFinite(durationSeconds) || durationSeconds < MIN_VAD_SEGMENT_SECONDS) {
+    throw new VadAudioSegmentError(
+      'too_short',
+      'Speech segment was too brief. Please continue speaking.'
+    );
+  }
+  if (durationSeconds > MAX_VAD_SEGMENT_SECONDS) {
+    throw new VadAudioSegmentError(
+      'too_long',
+      `Speech segment exceeded ${MAX_RECORDING_SECONDS}s limit. Please pause briefly between turns.`
+    );
+  }
+
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const abs = Math.abs(samples[i]);
+    if (abs > peak) peak = abs;
+  }
+
+  if (peak < 0.0015) {
+    throw new VadAudioSegmentError(
+      'silent',
+      'No clear voice signal detected. Please speak closer to the microphone.'
+    );
+  }
+
+  const wavBuffer = encodeMono16BitWav(samples, sampleRate);
+  if (wavBuffer.byteLength <= 44 || wavBuffer.byteLength > MAX_WAV_BYTES) {
+    throw new VadAudioSegmentError(
+      'invalid_size',
+      'Speech segment exceeded upload size limit (2 MB).'
+    );
+  }
+
+  const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+  return {
+    wavBlob,
+    durationSeconds: Number(durationSeconds.toFixed(2)),
+    sampleRate,
+    channels: 1,
+  };
 }
 
 export async function convertBlobToMono16kWav(blob: Blob): Promise<RecordedWavResult> {

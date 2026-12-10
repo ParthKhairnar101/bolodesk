@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { RequestStatus, ServiceRequestRecord, SupportedLanguage } from '../types';
+
+const INBOX_POLL_INTERVAL_MS = 3000;
 
 interface OwnerInboxViewProps {
   requests: ServiceRequestRecord[];
@@ -77,6 +79,39 @@ export function OwnerInboxView({
   const [refreshing, setRefreshing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const pollInFlightRef = useRef(false);
+
+  const runGuardedRefresh = useCallback(
+    async (showSpinner: boolean) => {
+      if (pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      if (showSpinner) {
+        setRefreshing(true);
+      }
+      try {
+        await onRefresh();
+      } catch {
+        // Keep current list on transient background poll failure
+      } finally {
+        pollInFlightRef.current = false;
+        if (showSpinner) {
+          setRefreshing(false);
+        }
+      }
+    },
+    [onRefresh]
+  );
+
+  // Poll incoming requests every 3s while Owner Inbox is mounted and active
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void runGuardedRefresh(false);
+    }, INBOX_POLL_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [runGuardedRefresh]);
 
   useEffect(() => {
     if (focusedRequestId) {
@@ -135,7 +170,7 @@ export function OwnerInboxView({
       const res = await api.performRequestAction(selectedRequest.id, action, noteValue);
       const updatedList = requests.map((r) => (r.id === res.request.id ? res.request : r));
       onRequestsUpdated(updatedList);
-      await onRefresh().catch(() => {});
+      await runGuardedRefresh(false);
       setOwnerNote('');
       setInfoPrompt('');
       setShowInfoPromptBox(false);
@@ -152,12 +187,7 @@ export function OwnerInboxView({
   };
 
   const handleManualRefresh = async () => {
-    setRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      setRefreshing(false);
-    }
+    await runGuardedRefresh(true);
   };
 
   const filterTabs: Array<{ id: 'all' | RequestStatus; label: string }> = [

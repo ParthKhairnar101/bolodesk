@@ -13,6 +13,11 @@ import type {
 } from './types';
 
 export default function App() {
+  const isCustomerMode = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('mode') === 'customer';
+  }, []);
+
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('desk');
   const [business, setBusiness] = useState<BusinessConfig | null>(null);
   const [session, setSession] = useState<ConversationSession | null>(null);
@@ -25,19 +30,25 @@ export default function App() {
     setLoading(true);
     setLoadError(null);
     try {
-      const [convRes, reqRes] = await Promise.all([
-        api.createConversation(),
-        api.listRequests('all'),
-      ]);
-      setBusiness(convRes.business);
-      setSession(convRes.session);
-      setRequests(reqRes.requests);
+      if (isCustomerMode) {
+        const convRes = await api.createConversation();
+        setBusiness(convRes.business);
+        setSession(convRes.session);
+      } else {
+        const [convRes, reqRes] = await Promise.all([
+          api.createConversation(),
+          api.listRequests('all'),
+        ]);
+        setBusiness(convRes.business);
+        setSession(convRes.session);
+        setRequests(reqRes.requests);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to connect to BoloDesk server.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isCustomerMode]);
 
   useEffect(() => {
     loadWorkspace();
@@ -56,6 +67,10 @@ export default function App() {
 
   const handleNavigate = useCallback(
     (screen: ActiveScreen, focusRequestId?: string) => {
+      if (isCustomerMode) {
+        setActiveScreen('desk');
+        return;
+      }
       if (focusRequestId) {
         setFocusedRequestId(focusRequestId);
       }
@@ -64,7 +79,7 @@ export default function App() {
         refreshRequests().catch(() => {});
       }
     },
-    [refreshRequests]
+    [isCustomerMode, refreshRequests]
   );
 
   const handlePrimaryAction = useCallback(() => {
@@ -105,24 +120,34 @@ export default function App() {
     [requests]
   );
 
-  return (
-    <div className="min-h-screen bg-[#FAF8F4] text-[#161B1A] flex flex-col">
-      <TopNav
-        activeScreen={activeScreen}
-        onNavigate={(screen) => handleNavigate(screen)}
-        onPrimaryAction={handlePrimaryAction}
-        pendingInboxCount={pendingInboxCount}
-      />
+  const currentScreen: ActiveScreen = isCustomerMode ? 'desk' : activeScreen;
 
-      <main className="flex-1">
+  return (
+    <div
+      className={
+        isCustomerMode
+          ? 'h-[100dvh] overflow-hidden bg-[#FAF8F4] text-[#161B1A] flex flex-col'
+          : 'min-h-screen bg-[#FAF8F4] text-[#161B1A] flex flex-col'
+      }
+    >
+      {!isCustomerMode && (
+        <TopNav
+          activeScreen={currentScreen}
+          onNavigate={(screen) => handleNavigate(screen)}
+          onPrimaryAction={handlePrimaryAction}
+          pendingInboxCount={pendingInboxCount}
+        />
+      )}
+
+      <main className={isCustomerMode ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'flex-1'}>
         {loading ? (
-          <div className="max-w-[1360px] mx-auto px-4 sm:px-8 py-12">
-            <div className="bg-white border border-[#E6E1D6] rounded-xl p-10 text-center">
-              <p className="text-sm text-[#4B5553]">Loading BoloDesk workspace…</p>
+          <div className={isCustomerMode ? 'p-4 flex-1 flex items-center justify-center' : 'max-w-[1360px] mx-auto px-4 sm:px-8 py-12'}>
+            <div className="bg-white border border-[#E6E1D6] rounded-xl p-8 text-center w-full max-w-md">
+              <p className="text-sm text-[#4B5553]">Loading BoloDesk…</p>
             </div>
           </div>
         ) : loadError || !business ? (
-          <div className="max-w-[1360px] mx-auto px-4 sm:px-8 py-12">
+          <div className={isCustomerMode ? 'p-4 flex-1 flex items-center justify-center' : 'max-w-[1360px] mx-auto px-4 sm:px-8 py-12'}>
             <div className="bg-white border border-[#E6E1D6] rounded-xl p-8 max-w-lg mx-auto text-center space-y-4">
               <h1 className="text-lg font-semibold text-[#161B1A]">Unable to Load Workspace</h1>
               <p className="text-sm text-[#4B5553]">
@@ -131,22 +156,23 @@ export default function App() {
               <button
                 type="button"
                 onClick={loadWorkspace}
-                className="px-4 py-2 text-sm font-medium text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg cursor-pointer"
+                className="px-4 py-2.5 min-h-[44px] text-sm font-medium text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg cursor-pointer"
               >
                 Retry Connection
               </button>
             </div>
           </div>
-        ) : activeScreen === 'desk' ? (
+        ) : currentScreen === 'desk' ? (
           <CustomerVoiceDeskView
             business={business}
             session={session}
+            isCustomerMode={isCustomerMode}
             onSessionChange={setSession}
             onRequestCreated={handleRequestCreated}
             onNavigate={handleNavigate}
             onStartNewConversation={handleStartNewConversation}
           />
-        ) : activeScreen === 'inbox' ? (
+        ) : currentScreen === 'inbox' ? (
           <OwnerInboxView
             requests={requests}
             businessName={business.name}

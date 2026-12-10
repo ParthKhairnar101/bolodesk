@@ -1,0 +1,529 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type {
+  BusinessConfig,
+  ConversationSession,
+  ServiceRequestRecord,
+} from '../types.ts';
+import {
+  AutoplayBlockedError,
+  createLiveConversationController,
+  type CreateVadHandlers,
+  type LiveConversationSnapshot,
+  type VadControllerInstance,
+} from './liveConversationController.ts';
+
+function makeBusiness(): BusinessConfig {
+  return {
+    id: 'biz_1',
+    name: 'Arogya Care Dental & Diagnostics',
+    category: 'Dental Clinic',
+    tagline: 'Trusted care',
+    description: 'Dental clinic',
+    address: 'Baner, Pune',
+    phone: '+91 98200 11223',
+    supportedLanguages: ['en', 'hi', 'hinglish', 'mr'],
+    operatingHours: [],
+    services: [],
+    faqs: [],
+    requestTypes: [
+      {
+        id: 'appointment_booking',
+        name: 'Appointment Booking',
+        description: 'Book an appointment',
+        keywords: ['appointment', 'book'],
+        confirmationLabel: 'Confirm Appointment',
+        fields: [
+          {
+            key: 'patient_name',
+            label: 'Patient Name',
+            type: 'text',
+            required: true,
+            placeholder: '',
+            options: [],
+            promptEn: 'Your name?',
+            promptHi: 'आपका नाम?',
+            promptHinglish: 'Aapka naam?',
+          },
+        ],
+      },
+    ],
+    escalationRules: {
+      allowCustomerEscalation: true,
+      triggerKeywords: [],
+      autoEscalateUrgentKeywords: [],
+      escalateAfterHours: false,
+      callbackSlaText: '15 mins',
+      escalationMessageEn: 'Callback arranged.',
+      escalationMessageHi: 'कॉल किया जाएगा।',
+      escalationMessageHinglish: 'Callback hoga.',
+    },
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+function makeSession(overrides: Partial<ConversationSession> = {}): ConversationSession {
+  return {
+    id: 'conv_live_1',
+    businessId: 'biz_1',
+    language: 'en',
+    state: 'idle',
+    activeRequestTypeId: null,
+    collectedData: {},
+    pendingFieldKey: null,
+    askedOptionalKeys: [],
+    messages: [
+      {
+        id: 'msg_greet_1',
+        role: 'assistant',
+        content: 'Welcome to Arogya Care Dental & Diagnostics. How can I help you?',
+        language: 'en',
+        timestamp: '2026-01-01T00:00:00.000Z',
+      },
+    ],
+    linkedRequestId: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeSpeechAudio(seconds = 0.8): Float32Array {
+  const len = Math.round(16000 * seconds);
+  const arr = new Float32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    arr[i] = 0.3 * Math.sin((2 * Math.PI * 300 * i) / 16000);
+  }
+  return arr;
+}
+
+test('Live conversation plays greeting once, pauses VAD during STT/thinking/TTS, and resumes listening after playback', async () => {
+  const events: string[] = [];
+  const statuses: string[] = [];
+  let vadHandlers!: CreateVadHandlers;
+  let vadRunning = false;
+  let vadDestroyed = false;
+
+  const business = makeBusiness();
+  const initialSession = makeSession();
+  let currentSession = initialSession;
+
+  const controller = createLiveConversationController<{ id: string }>({
+    playedMessageIds: new Set(),
+    greetingHandledSessions: new Set(),
+    unlockAudio: () => events.push('unlock_audio'),
+    requestMicrophone: async () => {
+      events.push('mic_requested');
+      return { id: 'stream_1' };
+    },
+    releaseMicrophone: (s) => events.push(`mic_released:${s.id}`),
+    createVad: async (handlers) => {
+      vadHandlers = handlers;
+      events.push('vad_created');
+      const vad: VadControllerInstance = {
+        start: async () => {
+          vadRunning = true;
+          events.push('vad_start');
+        },
+        pause: async () => {
+          if (vadRunning) {
+            vadRunning = false;
+            events.push('vad_pause');
+          }
+        },
+        destroy: async () => {
+          vadDestroyed = true;
+          vadRunning = false;
+          events.push('vad_destroy');
+        },
+      };
+      return vad;
+    },
+    transcribeAudio: async (wavBlob, hint) => {
+      assert.equal(vadRunning, false, 'VAD must be paused during transcription');
+      assert.equal(wavBlob.type, 'audio/wav');
+      const header = new DataView(await wavBlob.arrayBuffer());
+      assert.equal(header.getUint32(24, true), 16000);
+      assert.equal(header.getUint16(22, true), 1);
+      events.push(`transcribe:${hint}`);
+      return {
+        transcript: 'I want to book an appointment',
+        detectedLanguage: 'en',
+        sarvamLanguageCode: 'en-IN',
+        durationSeconds: 0.8,
+        modeUsed: 'transcribe',
+      };
+    },
+    sendMessage: async (_convId, transcript) => {
+      assert.equal(vadRunning, false, 'VAD must be paused during message handling');
+      events.push(`send:${transcript}`);
+      const updated = makeSession({
+        state: 'collecting_fields',
+        activeRequestTypeId: 'appointment_booking',
+        collectedData: {},
+        pendingFieldKey: 'patient_name',
+        messages: [
+          ...currentSession.messages,
+          {
+            id: 'msg_u1',
+            role: 'customer',
+            content: transcript,
+            language: 'en',
+            timestamp: '2026-01-01T00:00:05.000Z',
+          },
+          {
+            id: 'msg_a2',
+            role: 'assistant',
+            content: 'Sure, may I have your full name?',
+            language: 'en',
+            timestamp: '2026-01-01T00:00:06.000Z',
+          },
+        ],
+      });
+      return { session: updated, request: null };
+    },
+    playMessage: async (msg) => {
+      assert.equal(vadRunning, false, 'VAD must NEVER listen while assistant speaks');
+      events.push(`play_start:${msg.id}`);
+      // Any speech start during playback must be ignored
+      vadHandlers?.onSpeechStart?.();
+      events.push(`play_end:${msg.id}`);
+    },
+    onStateChange: (snap: LiveConversationSnapshot) => {
+      statuses.push(snap.status);
+    },
+    onSessionUpdate: (s) => {
+      currentSession = s;
+      events.push(`session_update:${s.state}`);
+    },
+  });
+
+  await controller.start(initialSession, business);
+  assert.equal(vadRunning, true);
+  assert.equal(controller.getSnapshot().status, 'listening');
+
+  // Customer speaks and finishes turn
+  vadHandlers.onSpeechStart();
+  assert.equal(controller.getSnapshot().status, 'customer_speaking');
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.8));
+
+  // Wait for async turn pipeline to settle
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(vadRunning, true);
+  assert.equal(controller.getSnapshot().status, 'listening');
+  assert.deepEqual(events, [
+    'unlock_audio',
+    'mic_requested',
+    'play_start:msg_greet_1',
+    'play_end:msg_greet_1',
+    'vad_created',
+    'vad_start',
+    'vad_pause',
+    'transcribe:hinglish',
+    'send:I want to book an appointment',
+    'session_update:collecting_fields',
+    'play_start:msg_a2',
+    'play_end:msg_a2',
+    'vad_start',
+  ]);
+  assert.deepEqual(statuses, [
+    'starting',
+    'assistant_speaking',
+    'listening',
+    'customer_speaking',
+    'transcribing',
+    'thinking',
+    'assistant_speaking',
+    'listening',
+  ]);
+
+  await controller.stop();
+  assert.equal(vadDestroyed, true);
+  assert.equal(controller.getSnapshot().status, 'idle');
+});
+
+test('Empty speech, misfire, silent audio, oversized segment, and empty STT safely resume listening without corrupting draft', async () => {
+  let vadHandlers!: CreateVadHandlers;
+  let transcribeCalls = 0;
+  let sendCalls = 0;
+  let sttResult = '';
+
+  const business = makeBusiness();
+  const session = makeSession({
+    state: 'collecting_fields',
+    activeRequestTypeId: 'appointment_booking',
+    collectedData: { patient_name: 'Riya Sharma' },
+  });
+
+  const controller = createLiveConversationController({
+    playedMessageIds: new Set(['msg_greet_1']),
+    greetingHandledSessions: new Set([session.id]),
+    requestMicrophone: async () => ({}),
+    createVad: async (handlers) => {
+      vadHandlers = handlers;
+      return {
+        start: async () => {},
+        pause: async () => {},
+        destroy: async () => {},
+      };
+    },
+    transcribeAudio: async () => {
+      transcribeCalls += 1;
+      return {
+        transcript: sttResult,
+        detectedLanguage: 'en',
+        sarvamLanguageCode: 'en-IN',
+        durationSeconds: 0.6,
+        modeUsed: 'transcribe',
+      };
+    },
+    sendMessage: async () => {
+      sendCalls += 1;
+      return { session, request: null };
+    },
+    playMessage: async () => {},
+    onStateChange: () => {},
+    onSessionUpdate: () => {},
+  });
+
+  await controller.start(session, business);
+  assert.equal(controller.getSnapshot().status, 'listening');
+
+  // 1. Misfire returns cleanly to listening
+  vadHandlers.onSpeechStart();
+  assert.equal(controller.getSnapshot().status, 'customer_speaking');
+  vadHandlers.onVADMisfire();
+  assert.equal(controller.getSnapshot().status, 'listening');
+
+  // 2. Empty and silent segments do not invoke STT
+  vadHandlers.onSpeechEnd(new Float32Array(0));
+  await new Promise((r) => setTimeout(r, 10));
+  vadHandlers.onSpeechEnd(new Float32Array(16000));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(transcribeCalls, 0);
+  assert.equal(controller.getSnapshot().status, 'listening');
+
+  // 3. Oversized segment sets notice cleanly and keeps listening
+  vadHandlers.onSpeechEnd(makeSpeechAudio(30));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(transcribeCalls, 0);
+  assert.match(controller.getSnapshot().notice || '', /limit/);
+  assert.equal(controller.getSnapshot().status, 'listening');
+
+  // 4. Blank STT transcript does not submit to workflow
+  sttResult = '   ';
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.6));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(transcribeCalls, 1);
+  assert.equal(sendCalls, 0);
+  assert.equal(controller.getSnapshot().status, 'listening');
+
+  await controller.destroy();
+});
+
+test('API/interpreter failures preserve draft state, autoplay block provides recovery, and confirmation gate stops VAD only after submission', async () => {
+  let vadHandlers!: CreateVadHandlers;
+  let vadDestroyed = false;
+  let blockNextPlay = true;
+  let failNextSend = true;
+  let activeSession = makeSession({
+    state: 'collecting_fields',
+    activeRequestTypeId: 'appointment_booking',
+    collectedData: { patient_name: 'Ravi Verma' },
+  });
+
+  const controller = createLiveConversationController({
+    playedMessageIds: new Set(['msg_greet_1']),
+    greetingHandledSessions: new Set([activeSession.id]),
+    requestMicrophone: async () => ({}),
+    createVad: async (handlers) => {
+      vadHandlers = handlers;
+      return {
+        start: async () => {},
+        pause: async () => {},
+        destroy: async () => {
+          vadDestroyed = true;
+        },
+      };
+    },
+    transcribeAudio: async () => ({
+      transcript: 'confirm',
+      detectedLanguage: 'en',
+      sarvamLanguageCode: 'en-IN',
+      durationSeconds: 0.7,
+      modeUsed: 'transcribe',
+    }),
+    sendMessage: async () => {
+      if (failNextSend) {
+        failNextSend = false;
+        throw new Error('Could not understand detail. Please rephrase.');
+      }
+      // First valid turn transitions to awaiting_confirmation (NOT submitted!)
+      if (activeSession.state === 'collecting_fields') {
+        activeSession = makeSession({
+          state: 'awaiting_confirmation',
+          activeRequestTypeId: 'appointment_booking',
+          collectedData: { patient_name: 'Ravi Verma' },
+          messages: [
+            ...activeSession.messages,
+            {
+              id: 'msg_confirm_prompt',
+              role: 'assistant',
+              content: 'Please confirm your details.',
+              language: 'en',
+              timestamp: '2026-01-01T00:00:07.000Z',
+            },
+          ],
+        });
+        return { session: activeSession, request: null };
+      }
+      // Explicit second turn confirms submission
+      activeSession = makeSession({
+        state: 'submitted',
+        activeRequestTypeId: 'appointment_booking',
+        collectedData: { patient_name: 'Ravi Verma' },
+        linkedRequestId: 'REQ-999',
+        messages: [
+          ...activeSession.messages,
+          {
+            id: 'msg_submitted',
+            role: 'assistant',
+            content: 'Submitted REQ-999.',
+            language: 'en',
+            timestamp: '2026-01-01T00:00:09.000Z',
+          },
+        ],
+      });
+      const req: ServiceRequestRecord = {
+        id: 'REQ-999',
+        businessId: 'biz_1',
+        conversationId: activeSession.id,
+        requestTypeId: 'appointment_booking',
+        requestTypeName: 'Appointment Booking',
+        customerName: 'Ravi Verma',
+        customerPhone: '9587643210',
+        language: 'en',
+        status: 'pending',
+        escalationReason: null,
+        ownerNote: null,
+        fields: { patient_name: 'Ravi Verma' },
+        transcript: activeSession.messages,
+        timeline: [],
+        createdAt: '2026-01-01T00:00:09.000Z',
+        updatedAt: '2026-01-01T00:00:09.000Z',
+      };
+      return { session: activeSession, request: req };
+    },
+    playMessage: async () => {
+      if (blockNextPlay) {
+        blockNextPlay = false;
+        throw new AutoplayBlockedError();
+      }
+    },
+    onStateChange: () => {},
+    onSessionUpdate: (s) => {
+      activeSession = s;
+    },
+  });
+
+  await controller.start(activeSession, makeBusiness());
+
+  // 1. sendMessage error preserves draft & resumes listening
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.7));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(activeSession.collectedData.patient_name, 'Ravi Verma');
+  assert.match(controller.getSnapshot().error || '', /rephrase/);
+  assert.equal(controller.getSnapshot().status, 'listening');
+
+  // 2. Reaching awaiting_confirmation requires explicit confirmation & handles autoplay block
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.7));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(activeSession.state, 'awaiting_confirmation');
+  assert.equal(controller.getSnapshot().status, 'paused');
+  assert.equal(controller.getSnapshot().autoplayBlockedMessage?.id, 'msg_confirm_prompt');
+
+  // User taps Play & Resume recovery control -> plays prompt and resumes listening
+  await controller.resume();
+  assert.equal(controller.getSnapshot().autoplayBlockedMessage, null);
+  assert.equal(controller.getSnapshot().status, 'listening');
+  assert.equal(vadDestroyed, false);
+
+  // 3. Explicit confirmation transitions to submitted and automatically shuts down VAD
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.7));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(activeSession.state, 'submitted');
+  assert.equal(vadDestroyed, true);
+  assert.equal(controller.getSnapshot().status, 'idle');
+});
+
+test('Duplicate onSpeechEnd suppression and session change / unmount cleanup prevent stale callbacks and handle MicVAD destroy errors', async () => {
+  let vadHandlers!: CreateVadHandlers;
+  let resolveTranscribe!: () => void;
+  let transcribeCount = 0;
+  let sendCount = 0;
+  let releasedMic = false;
+
+  const sessionA = makeSession({ id: 'conv_A' });
+  const sessionB = makeSession({ id: 'conv_B' });
+
+  const controller = createLiveConversationController<{ id: string }>({
+    playedMessageIds: new Set(['msg_greet_1']),
+    greetingHandledSessions: new Set(['conv_A']),
+    requestMicrophone: async () => ({ id: 'stream_A' }),
+    releaseMicrophone: () => {
+      releasedMic = true;
+    },
+    createVad: async (handlers) => {
+      vadHandlers = handlers;
+      return {
+        start: async () => {},
+        pause: async () => {},
+        destroy: async () => {
+          throw new Error('MicVAD has null stream, audio context, or processor adapter');
+        },
+      };
+    },
+    transcribeAudio: async () => {
+      transcribeCount += 1;
+      await new Promise<void>((r) => {
+        resolveTranscribe = r;
+      });
+      return {
+        transcript: 'Late result',
+        detectedLanguage: 'en',
+        sarvamLanguageCode: 'en-IN',
+        durationSeconds: 0.7,
+        modeUsed: 'transcribe',
+      };
+    },
+    sendMessage: async () => {
+      sendCount += 1;
+      return { session: sessionA, request: null };
+    },
+    playMessage: async () => {},
+    onStateChange: () => {},
+    onSessionUpdate: () => {},
+  });
+
+  await controller.start(sessionA, makeBusiness());
+
+  // Trigger duplicate onSpeechEnd calls back-to-back
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.7));
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.7));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(transcribeCount, 1);
+
+  // Switch conversation (Reset Chat) mid-turn while transcribeAudio is still pending
+  await controller.updateSessionContext(sessionB, makeBusiness());
+  assert.equal(controller.getSnapshot().status, 'idle');
+
+  // Late transcribe resolution must be ignored cleanly
+  resolveTranscribe();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sendCount, 0);
+  assert.equal(releasedMic, true);
+  assert.equal(controller.getSnapshot().status, 'idle');
+
+  await controller.destroy();
+});
