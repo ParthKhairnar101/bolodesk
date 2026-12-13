@@ -10,6 +10,7 @@ import {
   Loader2,
   MessageSquare,
   Mic,
+  MonitorSmartphone,
   Pause,
   PhoneForwarded,
   Play,
@@ -43,11 +44,18 @@ import {
   runVoiceInputStartSequence,
   type VoiceGreetingMessage,
 } from '../services/voiceTurnFlow';
+import { nowMs, reportVoiceStartupStage } from '../services/voiceStartupTiming';
+import {
+  createMobileDemoLauncher,
+  MobileDemoLaunchError,
+  type MobileDemoLauncher,
+} from '../services/mobileDemoLauncher';
 import type {
   ActiveScreen,
   BusinessConfig,
   ChatMessage,
   ConversationSession,
+  DemoWorkspace,
   ServiceRequestRecord,
   SupportedLanguage,
   VoiceStatus,
@@ -66,6 +74,7 @@ interface CustomerVoiceDeskViewProps {
   onRequestCreated: (request: ServiceRequestRecord) => void;
   onNavigate: (screen: ActiveScreen, focusRequestId?: string) => void;
   onStartNewConversation: (language?: SupportedLanguage) => Promise<void>;
+  onLaunchMobileMonitor?: (workspace: DemoWorkspace, customerKey: string) => void;
 }
 
 const LANGUAGE_LABELS: Record<SupportedLanguage, string> = {
@@ -112,6 +121,7 @@ export function CustomerVoiceDeskView({
   onRequestCreated,
   onNavigate,
   onStartNewConversation,
+  onLaunchMobileMonitor,
 }: CustomerVoiceDeskViewProps) {
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
@@ -157,6 +167,10 @@ export function CustomerVoiceDeskView({
   const [isPreparingVoice, setIsPreparingVoice] = useState(false);
   const [isPlayingGreeting, setIsPlayingGreeting] = useState(false);
 
+  // Mobile Demo + Live Monitor launcher (default Arogya Care desk only)
+  const [mobileDemoLaunching, setMobileDemoLaunching] = useState(false);
+  const [mobileDemoError, setMobileDemoError] = useState<string | null>(null);
+
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -173,6 +187,7 @@ export function CustomerVoiceDeskView({
   const langSwitchSeqRef = useRef(0);
   const prevSessionIdRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
+  const sessionRef = useRef<ConversationSession | null>(session);
 
   const onSessionChangeRef = useRef(onSessionChange);
   const onRequestCreatedRef = useRef(onRequestCreated);
@@ -180,6 +195,15 @@ export function CustomerVoiceDeskView({
   const demoCustomerKeyRef = useRef<string | null>(demoCustomerKey);
   const onDemoExpiredRef = useRef(onDemoExpired);
   const liveControllerRef = useRef<LiveConversationController | null>(null);
+  const mobileDemoLauncherRef = useRef<MobileDemoLauncher | null>(null);
+
+  if (!mobileDemoLauncherRef.current) {
+    mobileDemoLauncherRef.current = createMobileDemoLauncher({
+      createDemoWorkspace: (language) => api.createDemoWorkspace(language),
+      confirmDemoSetup: (token, draftBusiness) => api.confirmDemoSetup(token, draftBusiness),
+      openDemoLiveMonitor: (token) => api.openDemoLiveMonitor(token),
+    });
+  }
 
   useEffect(() => {
     onSessionChangeRef.current = onSessionChange;
@@ -196,6 +220,32 @@ export function CustomerVoiceDeskView({
   useEffect(() => {
     demoCustomerKeyRef.current = demoCustomerKey;
   }, [demoCustomerKey]);
+
+  const handleLaunchMobileDemo = useCallback(async () => {
+    if (!onLaunchMobileMonitor || mobileDemoLaunching) {
+      return;
+    }
+    setMobileDemoError(null);
+    setMobileDemoLaunching(true);
+    try {
+      const result = await mobileDemoLauncherRef.current?.launch(business);
+      if (result && isMountedRef.current) {
+        onLaunchMobileMonitor(result.workspace, result.customerKey);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setMobileDemoError(
+          err instanceof MobileDemoLaunchError
+            ? err.message
+            : 'Unable to launch the mobile demo. Please try again.'
+        );
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setMobileDemoLaunching(false);
+      }
+    }
+  }, [business, mobileDemoLaunching, onLaunchMobileMonitor]);
 
   useEffect(() => {
     onDemoExpiredRef.current = onDemoExpired;
@@ -278,8 +328,15 @@ export function CustomerVoiceDeskView({
       }
 
       setSynthesizingMsgId(msg.id);
+      // Dev-only timing: measure greeting synthesis (the initial assistant message) so
+      // startup-delay tuning can distinguish TTS latency from playback latency.
+      const isInitialGreeting = sessionRef.current?.messages[0]?.id === msg.id;
+      const synthesisStartedAt = isInitialGreeting ? nowMs() : 0;
       try {
         const res = await api.synthesizeSpeech(msg.content, msg.language);
+        if (isInitialGreeting) {
+          reportVoiceStartupStage('greeting_synthesis', nowMs() - synthesisStartedAt);
+        }
         const blob = base64AudioToBlob(res.audioBase64, res.mimeType);
         const url = URL.createObjectURL(blob);
         audioCacheRef.current.set(msg.id, url);
@@ -602,6 +659,7 @@ export function CustomerVoiceDeskView({
 
   // Keep live controller synchronized with session updates & clean up on session change or completion
   useEffect(() => {
+    sessionRef.current = session;
     if (!session) return;
     void liveControllerRef.current?.updateSessionContext(session, business);
   }, [business, session]);
@@ -2473,6 +2531,60 @@ export function CustomerVoiceDeskView({
 
         {/* Right: Structured Request Workflow & Business Reference */}
         <aside className="lg:col-span-5 space-y-6">
+          {/* Launch Mobile Demo + Live Monitor (owner-only, default desk) */}
+          {!isCustomerMode && !demoToken && onLaunchMobileMonitor && (
+            <div
+              className="bg-white border border-[#CCFBF1] rounded-xl p-6"
+              data-testid="mobile-demo-launcher-card"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-lg bg-[#F0FDFA] border border-[#CCFBF1] flex items-center justify-center shrink-0">
+                  <MonitorSmartphone className="w-5 h-5 text-[#0F766E]" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-base font-semibold text-[#161B1A]">
+                    Mobile Demo + Live Monitor
+                  </h2>
+                  <p className="mt-1 text-xs text-[#4B5553]">
+                    Launch a temporary demo workspace pre-filled with a copy of this business
+                    configuration, then open the read-only Live Monitor with a QR link for a
+                    mobile customer session. The permanent configuration is never modified.
+                  </p>
+                </div>
+              </div>
+
+              {mobileDemoError && (
+                <p
+                  className="mt-3 text-xs text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] rounded-md px-3 py-2"
+                  data-testid="mobile-demo-launcher-error"
+                  role="alert"
+                >
+                  {mobileDemoError}
+                </p>
+              )}
+
+              <button
+                type="button"
+                onClick={handleLaunchMobileDemo}
+                disabled={mobileDemoLaunching}
+                data-testid="mobile-demo-launch-button"
+                className="mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg cursor-pointer transition-colors"
+              >
+                {mobileDemoLaunching ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    <span>Launching demo workspace…</span>
+                  </>
+                ) : (
+                  <>
+                    <MonitorSmartphone className="w-4 h-4" aria-hidden="true" />
+                    <span>Launch Mobile Demo + Live Monitor</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
           {/* Request Progress / Review & Confirm Card */}
           <div className="bg-white border border-[#E6E1D6] rounded-xl p-6">
             <div className="flex items-start justify-between gap-4">

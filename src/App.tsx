@@ -554,6 +554,7 @@ export default function App() {
             onRequestCreated={handleRequestCreated}
             onNavigate={handleNavigate}
             onStartNewConversation={handleStartNewConversation}
+            onLaunchMobileMonitor={handleOpenLiveMonitor}
           />
         ) : currentScreen === 'inbox' ? (
           <OwnerInboxView
