@@ -12,7 +12,6 @@ import {
   VadAudioSegmentError,
 } from './voiceAdapter.ts';
 import { shouldPlayInitialGreeting } from './voiceTurnFlow.ts';
-import { nowMs, reportVoiceStartupStage } from './voiceStartupTiming.ts';
 
 export type LiveConversationStatus =
   | 'idle'
@@ -172,14 +171,6 @@ export function createLiveConversationController<TStream = MediaStream>(
   let preAcquiredStream: TStream | null = null;
   let currentSession: ConversationSession | null = null;
   let currentBusiness: BusinessConfig | null = null;
-  let startupStartedAt: number | null = null;
-
-  const reportFirstListening = () => {
-    if (startupStartedAt !== null) {
-      reportVoiceStartupStage('first_listening', nowMs() - startupStartedAt);
-      startupStartedAt = null;
-    }
-  };
 
   const isActiveStatus = (s: LiveConversationStatus) =>
     s !== 'idle' && s !== 'error';
@@ -593,84 +584,68 @@ export function createLiveConversationController<TStream = MediaStream>(
     await safeResumeVad(expectedRunId);
   };
 
-  const buildVadHandlers = (expectedRunId: number): CreateVadHandlers => ({
-    onSpeechStart: () => {
-      if (
-        destroyed ||
-        expectedRunId !== runId ||
-        turnInFlight ||
-        userPaused ||
-        status !== 'listening'
-      ) {
-        return;
-      }
-      setSnapshot('customer_speaking');
-    },
-    onSpeechRealStart: () => {
-      if (
-        destroyed ||
-        expectedRunId !== runId ||
-        turnInFlight ||
-        userPaused ||
-        status !== 'listening'
-      ) {
-        return;
-      }
-      setSnapshot('customer_speaking');
-    },
-    onVADMisfire: () => {
-      if (destroyed || expectedRunId !== runId || turnInFlight || userPaused) {
-        return;
-      }
-      if (status === 'customer_speaking') {
-        setSnapshot('listening');
-      }
-    },
-    onSpeechEnd: (audio) => {
-      void handleSpeechSegment(audio, expectedRunId);
-    },
-    consumeInitialStream: () => {
-      const s = preAcquiredStream as unknown as MediaStream | null;
-      preAcquiredStream = null;
-      return s;
-    },
-  });
+  const initAndStartVad = async (expectedRunId: number) => {
+    if (destroyed || expectedRunId !== runId) return;
 
-  // Creates the MicVAD instance (model download + ONNX session) without activating
-  // speech detection: MicVAD.new() with startOnLoad:false acquires no stream, creates
-  // no AudioContext/worklet, and processes no frames until start() is called.
-  const createVadInstance = async (
-    expectedRunId: number
-  ): Promise<VadControllerInstance | null> => {
-    if (destroyed || expectedRunId !== runId) {
-      return null;
-    }
-    const createdVad = await deps.createVad(buildVadHandlers(expectedRunId));
+    const createdVad = await deps.createVad({
+      onSpeechStart: () => {
+        if (
+          destroyed ||
+          expectedRunId !== runId ||
+          turnInFlight ||
+          userPaused ||
+          status !== 'listening'
+        ) {
+          return;
+        }
+        setSnapshot('customer_speaking');
+      },
+      onSpeechRealStart: () => {
+        if (
+          destroyed ||
+          expectedRunId !== runId ||
+          turnInFlight ||
+          userPaused ||
+          status !== 'listening'
+        ) {
+          return;
+        }
+        setSnapshot('customer_speaking');
+      },
+      onVADMisfire: () => {
+        if (destroyed || expectedRunId !== runId || turnInFlight || userPaused) {
+          return;
+        }
+        if (status === 'customer_speaking') {
+          setSnapshot('listening');
+        }
+      },
+      onSpeechEnd: (audio) => {
+        void handleSpeechSegment(audio, expectedRunId);
+      },
+      consumeInitialStream: () => {
+        const s = preAcquiredStream as unknown as MediaStream | null;
+        preAcquiredStream = null;
+        return s;
+      },
+    });
+
     if (destroyed || expectedRunId !== runId) {
       await safeTeardownVad(createdVad);
       releaseUnusedStream();
-      return null;
-    }
-    return createdVad;
-  };
-
-  // Activates an already-prepared VAD instance and transitions to listening.
-  const startPreparedVad = async (expectedRunId: number) => {
-    if (destroyed || expectedRunId !== runId || !vad) {
       return;
     }
-    const targetVad = vad;
-    const activationStartedAt = nowMs();
+
+    vad = createdVad;
     try {
-      await targetVad.start();
+      await vad.start();
     } catch (err) {
-      if (vad === targetVad) {
-        await safeTeardownVad(targetVad);
+      if (vad === createdVad) {
+        await safeTeardownVad(createdVad);
         vad = null;
       }
       throw err;
     }
-    reportVoiceStartupStage('vad_activated', nowMs() - activationStartedAt);
 
     if (destroyed || expectedRunId !== runId) {
       await safeTeardownVad(vad);
@@ -685,20 +660,7 @@ export function createLiveConversationController<TStream = MediaStream>(
       return;
     }
 
-    reportFirstListening();
     setSnapshot('listening');
-  };
-
-  const initAndStartVad = async (expectedRunId: number) => {
-    if (destroyed || expectedRunId !== runId) return;
-    if (!vad) {
-      const preparedAt = nowMs();
-      const createdVad = await createVadInstance(expectedRunId);
-      if (!createdVad) return;
-      vad = createdVad;
-      reportVoiceStartupStage('vad_prepared', nowMs() - preparedAt);
-    }
-    await startPreparedVad(expectedRunId);
   };
 
   const start = async (session: ConversationSession, business: BusinessConfig) => {
@@ -720,7 +682,6 @@ export function createLiveConversationController<TStream = MediaStream>(
     userPaused = false;
     blockedBeforeVadStart = false;
     pendingLanguageSwitch = null;
-    startupStartedAt = nowMs();
 
     setSnapshot('starting', {
       error: null,
@@ -735,7 +696,6 @@ export function createLiveConversationController<TStream = MediaStream>(
       // Ignore audio unlock errors
     }
 
-    const micStartedAt = nowMs();
     try {
       const stream = await deps.requestMicrophone();
       if (destroyed || myRun !== runId) {
@@ -750,7 +710,6 @@ export function createLiveConversationController<TStream = MediaStream>(
       }
       return;
     }
-    reportVoiceStartupStage('microphone_acquired', nowMs() - micStartedAt);
 
     const greeting = getInitialGreetingFromSession(session);
     const playGreetingFirst = shouldPlayInitialGreeting(
@@ -764,100 +723,37 @@ export function createLiveConversationController<TStream = MediaStream>(
       deps.greetingHandledSessions.add(session.id);
     }
 
-    // Prepare the VAD instance (model download + ONNX session) concurrently with the
-    // initial greeting synthesis/playback. Preparation never activates speech
-    // detection: MicVAD.new() with startOnLoad:false acquires no stream, creates no
-    // AudioContext/worklet, and processes no frames until start() is called below —
-    // strictly after the greeting finishes.
-    let preparedVad: VadControllerInstance | null = null;
-    let preparationError: unknown = null;
-    const preparationStartedAt = nowMs();
-    const preparePromise = (async () => {
+    if (playGreetingFirst && greeting && !pendingLanguageSwitch) {
+      setSnapshot('assistant_speaking');
       try {
-        const createdVad = await createVadInstance(myRun);
-        if (createdVad && !destroyed && myRun === runId) {
-          reportVoiceStartupStage('vad_prepared', nowMs() - preparationStartedAt);
-          preparedVad = createdVad;
+        await deps.playMessage(greeting);
+        if (destroyed || myRun !== runId) {
+          releaseUnusedStream();
+          return;
         }
+        deps.playedMessageIds.add(greeting.id);
       } catch (err) {
-        preparationError = err;
+        if (destroyed || myRun !== runId) {
+          releaseUnusedStream();
+          return;
+        }
+        if (err instanceof AutoplayBlockedError) {
+          blockedBeforeVadStart = true;
+          setSnapshot('paused', {
+            autoplayBlockedMessage: greeting,
+            notice: 'Browser blocked welcome audio. Tap Play & Resume to hear it and start listening.',
+          });
+          return;
+        }
+        notice =
+          err instanceof Error && err.message
+            ? `${err.message} Starting live microphone.`
+            : 'Welcome audio could not be played. Starting live microphone.';
       }
-    })();
-
-    const shouldPlayGreeting = Boolean(
-      playGreetingFirst && greeting && !pendingLanguageSwitch
-    );
-    let greetingAutoplayBlocked = false;
-    let greetingFailed = false;
-    let greetingFailureMessage: string | null = null;
-    const greetingStartedAt = nowMs();
-    const greetingPromise = shouldPlayGreeting
-      ? (async () => {
-          setSnapshot('assistant_speaking');
-          try {
-            await deps.playMessage(greeting!);
-            if (destroyed || myRun !== runId) {
-              return;
-            }
-            deps.playedMessageIds.add(greeting!.id);
-          } catch (err) {
-            if (destroyed || myRun !== runId) {
-              return;
-            }
-            if (err instanceof AutoplayBlockedError) {
-              greetingAutoplayBlocked = true;
-              return;
-            }
-            greetingFailureMessage =
-              err instanceof Error && err.message ? err.message : null;
-            greetingFailed = true;
-          }
-        })()
-      : Promise.resolve();
-
-    await Promise.all([preparePromise, greetingPromise]);
-    if (shouldPlayGreeting) {
-      reportVoiceStartupStage('greeting_playback', nowMs() - greetingStartedAt);
-    }
-
-    // Attach the prepared instance so pause/stop/destroy/resume manage it consistently.
-    if (preparedVad && !destroyed && myRun === runId) {
-      vad = preparedVad;
     }
 
     if (destroyed || myRun !== runId) {
       releaseUnusedStream();
-      return;
-    }
-
-    if (greetingAutoplayBlocked && greeting) {
-      if (!vad) {
-        blockedBeforeVadStart = true;
-      }
-      autoplayBlockedMessage = greeting;
-      setSnapshot('paused', {
-        autoplayBlockedMessage: greeting,
-        notice:
-          'Browser blocked welcome audio. Tap Play & Resume to hear it and start listening.',
-      });
-      return;
-    }
-
-    if (greetingFailed) {
-      notice = greetingFailureMessage
-        ? `${greetingFailureMessage} Starting live microphone.`
-        : 'Welcome audio could not be played. Starting live microphone.';
-    }
-
-    if (preparationError) {
-      releaseUnusedStream();
-      if (!destroyed && myRun === runId) {
-        const msg =
-          preparationError instanceof Error && preparationError.message
-            ? preparationError.message
-            : 'Unable to start voice detection in this browser.';
-        setSnapshot('error', { error: msg });
-      }
       return;
     }
 
@@ -873,7 +769,7 @@ export function createLiveConversationController<TStream = MediaStream>(
     }
 
     try {
-      await startPreparedVad(myRun);
+      await initAndStartVad(myRun);
     } catch (err) {
       releaseUnusedStream();
       if (!destroyed && myRun === runId) {
