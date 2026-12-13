@@ -17,6 +17,7 @@ import type {
 
 interface ActiveTempDemoState {
   token: string;
+  customerKey: string | null;
   mode: 'monitor' | 'web';
   subScreen: 'desk' | 'inbox';
   workspace: DemoWorkspace;
@@ -30,6 +31,7 @@ export default function App() {
     if (typeof window === 'undefined') {
       return {
         demoToken: null as string | null,
+        customerKey: null as string | null,
         isCustomerMode: false,
         initialVoiceSetup: false,
       };
@@ -38,8 +40,10 @@ export default function App() {
     const mode = params.get('mode');
     const role = params.get('role');
     const demo = params.get('demo')?.trim() || null;
+    const customerKey = params.get('ck')?.trim() || null;
     return {
       demoToken: demo,
+      customerKey,
       isCustomerMode: mode === 'customer' || role === 'customer',
       initialVoiceSetup: mode === 'voice-setup',
     };
@@ -47,6 +51,7 @@ export default function App() {
 
   const isCustomerMode = urlState.isCustomerMode;
   const urlDemoToken = urlState.demoToken;
+  const urlCustomerKey = urlState.customerKey;
 
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>(
     urlState.initialVoiceSetup ? 'voice_setup' : 'desk'
@@ -59,6 +64,7 @@ export default function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [demoExpiredNotice, setDemoExpiredNotice] = useState<string | null>(null);
   const [activeTempDemo, setActiveTempDemo] = useState<ActiveTempDemoState | null>(null);
+  const [mobileDemoOrigin, setMobileDemoOrigin] = useState<'web' | 'mobile' | null>(null);
   const [tempDemoTickMs, setTempDemoTickMs] = useState(() => Date.now());
 
   const loadWorkspace = useCallback(async () => {
@@ -68,16 +74,20 @@ export default function App() {
     try {
       if (urlDemoToken && isCustomerMode) {
         // Mobile / URL-based customer joining temporary demo workspace
-        const res = await api.createDemoCustomerSession(urlDemoToken, 'mobile');
+        const res = await api.createDemoCustomerSession(urlDemoToken, 'mobile', {
+          customerKey: urlCustomerKey,
+        });
         setBusiness(res.business);
         setSession(res.session);
         setRequests(res.requests);
+        setMobileDemoOrigin(res.workspace.origin || 'mobile');
       } else if (urlDemoToken && !isCustomerMode) {
         // Desktop observer URL (?demo=<token>)
         const res = await api.getDemoWorkspace(urlDemoToken);
         const targetBiz = res.workspace.confirmedBusiness || res.workspace.draftBusiness;
         setActiveTempDemo({
           token: res.workspace.token,
+          customerKey: urlCustomerKey,
           mode: 'monitor',
           subScreen: 'desk',
           workspace: res.workspace,
@@ -107,7 +117,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [isCustomerMode, urlDemoToken]);
+  }, [isCustomerMode, urlCustomerKey, urlDemoToken]);
 
   useEffect(() => {
     loadWorkspace();
@@ -156,15 +166,18 @@ export default function App() {
         const res = await api.createDemoCustomerSession(urlDemoToken, 'mobile', {
           language,
           forceNew: true,
+          customerKey: urlCustomerKey,
         });
         setBusiness(res.business);
         setSession(res.session);
+        setMobileDemoOrigin(res.workspace.origin || 'mobile');
         return;
       }
       if (activeTempDemo && activeTempDemo.mode === 'web') {
         const res = await api.createDemoCustomerSession(activeTempDemo.token, 'web', {
           language,
           forceNew: true,
+          customerKey: activeTempDemo.customerKey,
         });
         setActiveTempDemo((prev) =>
           prev
@@ -183,7 +196,7 @@ export default function App() {
       setBusiness(convRes.business);
       setSession(convRes.session);
     },
-    [activeTempDemo, isCustomerMode, urlDemoToken]
+    [activeTempDemo, isCustomerMode, urlCustomerKey, urlDemoToken]
   );
 
   const handleNavigate = useCallback(
@@ -263,11 +276,12 @@ export default function App() {
     [handleStartNewConversation, refreshRequests, session?.language]
   );
 
-  const handleLaunchWebDemo = useCallback(async (ws: DemoWorkspace) => {
-    const res = await api.createDemoCustomerSession(ws.token, 'web');
+  const handleLaunchWebDemo = useCallback(async (ws: DemoWorkspace, customerKey: string) => {
+    const res = await api.createDemoCustomerSession(ws.token, 'web', { customerKey });
     setDemoExpiredNotice(null);
     setActiveTempDemo({
       token: res.workspace.token,
+      customerKey,
       mode: 'web',
       subScreen: 'desk',
       workspace: res.workspace,
@@ -277,10 +291,11 @@ export default function App() {
     });
   }, []);
 
-  const handleOpenLiveMonitor = useCallback((ws: DemoWorkspace) => {
+  const handleOpenLiveMonitor = useCallback((ws: DemoWorkspace, customerKey: string) => {
     setDemoExpiredNotice(null);
     setActiveTempDemo({
       token: ws.token,
+      customerKey,
       mode: 'monitor',
       subScreen: 'desk',
       workspace: ws,
@@ -403,6 +418,7 @@ export default function App() {
         ) : activeTempDemo?.mode === 'monitor' ? (
           <DemoLiveMonitorView
             token={activeTempDemo.token}
+            customerKey={activeTempDemo.customerKey}
             initialWorkspace={activeTempDemo.workspace}
             initialSession={activeTempDemo.session}
             initialRequests={activeTempDemo.requests}
@@ -469,6 +485,8 @@ export default function App() {
                 business={activeTempDemo.business}
                 session={activeTempDemo.session}
                 demoToken={activeTempDemo.token}
+                demoCustomerKey={activeTempDemo.customerKey}
+                demoOrigin={activeTempDemo.workspace.origin || 'web'}
                 onEndDemo={
                   activeTempDemo.workspace.status === 'ended' ? undefined : handleEndWebDemo
                 }
@@ -527,6 +545,8 @@ export default function App() {
             session={session}
             isCustomerMode={isCustomerMode}
             demoToken={urlDemoToken && isCustomerMode ? urlDemoToken : null}
+            demoCustomerKey={urlDemoToken && isCustomerMode ? urlCustomerKey : null}
+            demoOrigin={urlDemoToken && isCustomerMode ? mobileDemoOrigin || 'mobile' : null}
             onDemoExpired={
               urlDemoToken && isCustomerMode ? (msg) => setDemoExpiredNotice(msg) : undefined
             }

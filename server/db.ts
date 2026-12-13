@@ -112,12 +112,14 @@ export function getDb(): Database.Database {
     CREATE TABLE IF NOT EXISTS demo_workspaces (
       id TEXT PRIMARY KEY,
       token TEXT NOT NULL UNIQUE,
+      customer_key TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL,
       origin TEXT,
       setup_language TEXT NOT NULL,
       draft_business_json TEXT NOT NULL,
       setup_messages_json TEXT NOT NULL,
       missing_fields_json TEXT NOT NULL DEFAULT '[]',
+      pending_suggestions_json TEXT NOT NULL DEFAULT '{"faqs":[],"fields":[]}',
       confirmed_business_json TEXT,
       active_conversation_id TEXT,
       created_at TEXT NOT NULL,
@@ -196,6 +198,19 @@ export function getDb(): Database.Database {
   }
   if (!convColNames.has('pending_address_detail_key')) {
     db.exec(`ALTER TABLE conversations ADD COLUMN pending_address_detail_key TEXT`);
+  }
+
+  const demoWsCols = db
+    .prepare('PRAGMA table_info(demo_workspaces)')
+    .all() as Array<{ name: string }>;
+  const demoWsColNames = new Set(demoWsCols.map((c) => c.name));
+  if (!demoWsColNames.has('customer_key')) {
+    db.exec(`ALTER TABLE demo_workspaces ADD COLUMN customer_key TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!demoWsColNames.has('pending_suggestions_json')) {
+    db.exec(
+      `ALTER TABLE demo_workspaces ADD COLUMN pending_suggestions_json TEXT NOT NULL DEFAULT '{"faqs":[],"fields":[]}'`
+    );
   }
 
   dbInstance = db;
@@ -1391,6 +1406,10 @@ export function generateDemoToken(): string {
   return crypto.randomBytes(24).toString('base64url');
 }
 
+export function generateDemoCustomerKey(): string {
+  return crypto.randomBytes(18).toString('base64url');
+}
+
 export function createBlankDemoBusinessDraft(
   businessId: string,
   setupLanguage: SupportedLanguage = 'en'
@@ -1426,6 +1445,19 @@ export function createBlankDemoBusinessDraft(
   };
 }
 
+function parsePendingSuggestions(raw: string | null | undefined): DemoWorkspace['pendingSuggestions'] {
+  if (!raw) return { faqs: [], fields: [] };
+  try {
+    const parsed = JSON.parse(raw) as Partial<DemoWorkspace['pendingSuggestions']>;
+    return {
+      faqs: Array.isArray(parsed?.faqs) ? parsed.faqs : [],
+      fields: Array.isArray(parsed?.fields) ? parsed.fields : [],
+    };
+  } catch {
+    return { faqs: [], fields: [] };
+  }
+}
+
 function mapDemoWorkspaceRow(row: Record<string, string | null>): DemoWorkspace {
   return {
     id: String(row.id),
@@ -1436,6 +1468,7 @@ function mapDemoWorkspaceRow(row: Record<string, string | null>): DemoWorkspace 
     draftBusiness: JSON.parse(String(row.draft_business_json || '{}')),
     setupMessages: JSON.parse(row.setup_messages_json || '[]'),
     missingFields: JSON.parse(row.missing_fields_json || '[]'),
+    pendingSuggestions: parsePendingSuggestions(row.pending_suggestions_json),
     confirmedBusiness: row.confirmed_business_json
       ? (JSON.parse(row.confirmed_business_json) as BusinessConfig)
       : null,
@@ -1448,24 +1481,30 @@ function mapDemoWorkspaceRow(row: Record<string, string | null>): DemoWorkspace 
   };
 }
 
-export function createDemoWorkspace(workspace: DemoWorkspace): DemoWorkspace {
+export function createDemoWorkspace(
+  workspace: DemoWorkspace,
+  customerKey: string = generateDemoCustomerKey()
+): DemoWorkspace {
   const db = getDb();
+  const normalizedSuggestions = workspace.pendingSuggestions || { faqs: [], fields: [] };
   db.prepare(
     `INSERT INTO demo_workspaces (
-      id, token, status, origin, setup_language,
+      id, token, customer_key, status, origin, setup_language,
       draft_business_json, setup_messages_json, missing_fields_json,
-      confirmed_business_json, active_conversation_id,
+      pending_suggestions_json, confirmed_business_json, active_conversation_id,
       created_at, updated_at, ended_at, expires_at, last_activity_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     workspace.id,
     workspace.token,
+    customerKey,
     workspace.status,
     workspace.origin,
     workspace.setupLanguage,
     JSON.stringify(workspace.draftBusiness),
     JSON.stringify(workspace.setupMessages),
     JSON.stringify(workspace.missingFields),
+    JSON.stringify(normalizedSuggestions),
     workspace.confirmedBusiness ? JSON.stringify(workspace.confirmedBusiness) : null,
     workspace.activeConversationId,
     workspace.createdAt,
@@ -1474,7 +1513,36 @@ export function createDemoWorkspace(workspace: DemoWorkspace): DemoWorkspace {
     workspace.expiresAt,
     workspace.lastActivityAt
   );
-  return workspace;
+  return {
+    ...workspace,
+    pendingSuggestions: normalizedSuggestions,
+  };
+}
+
+export function getDemoCustomerKey(workspaceId: string): string {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT customer_key FROM demo_workspaces WHERE id = ?')
+    .get(workspaceId) as { customer_key?: string } | undefined;
+  if (!row) return '';
+  if (row.customer_key && row.customer_key.trim()) {
+    return row.customer_key.trim();
+  }
+  const generated = generateDemoCustomerKey();
+  db.prepare('UPDATE demo_workspaces SET customer_key = ? WHERE id = ?').run(generated, workspaceId);
+  return generated;
+}
+
+export function verifyDemoCustomerKey(workspaceId: string, providedKey: string | undefined | null): boolean {
+  if (!providedKey || typeof providedKey !== 'string') return false;
+  const trimmedProvided = providedKey.trim();
+  if (!trimmedProvided) return false;
+  const expected = getDemoCustomerKey(workspaceId);
+  if (!expected) return false;
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(trimmedProvided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
 export function saveDemoWorkspace(workspace: DemoWorkspace): DemoWorkspace {
@@ -1482,6 +1550,7 @@ export function saveDemoWorkspace(workspace: DemoWorkspace): DemoWorkspace {
   const now = new Date().toISOString();
   const updated: DemoWorkspace = {
     ...workspace,
+    pendingSuggestions: workspace.pendingSuggestions || { faqs: [], fields: [] },
     updatedAt: now,
     lastActivityAt: now,
   };
@@ -1493,6 +1562,7 @@ export function saveDemoWorkspace(workspace: DemoWorkspace): DemoWorkspace {
       draft_business_json = ?,
       setup_messages_json = ?,
       missing_fields_json = ?,
+      pending_suggestions_json = ?,
       confirmed_business_json = ?,
       active_conversation_id = ?,
       updated_at = ?,
@@ -1507,6 +1577,7 @@ export function saveDemoWorkspace(workspace: DemoWorkspace): DemoWorkspace {
     JSON.stringify(updated.draftBusiness),
     JSON.stringify(updated.setupMessages),
     JSON.stringify(updated.missingFields),
+    JSON.stringify(updated.pendingSuggestions),
     updated.confirmedBusiness ? JSON.stringify(updated.confirmedBusiness) : null,
     updated.activeConversationId,
     updated.updatedAt,

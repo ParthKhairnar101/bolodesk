@@ -32,11 +32,11 @@ async function apiJson<T>(
   init?: RequestInit
 ): Promise<{ status: number; data: T & { error?: string } }> {
   const res = await fetch(`${baseUrl}${urlPath}`, {
+    ...init,
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers || {}),
     },
-    ...init,
   });
   const data = (await res.json()) as T & { error?: string };
   return { status: res.status, data };
@@ -1142,22 +1142,50 @@ test('Arogya Care defaults, API business config, and spoken phone clarification 
   }
 });
 
-test('Temporary voice-setup demo workspace lifecycle is completely isolated from Arogya Care and purges cleanly 30s after End Demo', async () => {
+test('Temporary voice-setup demo workspace lifecycle requires Sarvam 105B for AI turns, supports suggestions/Mode B, isolates Arogya Care, and purges 30s after End Demo', async () => {
   await apiJson('/api/business/reset-sample', { method: 'POST' });
   const initialPermanentReqs = await apiJson<{ requests: ServiceRequestRecord[] }>('/api/requests');
   assert.equal(initialPermanentReqs.status, 200);
   const initialPermCount = initialPermanentReqs.data.requests.length;
 
-  // 1. Create blank demo workspace
-  const createRes = await apiJson<{ workspace: DemoWorkspace }>('/api/demo/workspaces', {
-    method: 'POST',
-    body: JSON.stringify({ language: 'en' }),
-  });
+  // 1. Create blank demo workspace (returns secret customerKey separately from public workspace)
+  const createRes = await apiJson<{ workspace: DemoWorkspace; customerKey: string }>(
+    '/api/demo/workspaces',
+    {
+      method: 'POST',
+      body: JSON.stringify({ language: 'en' }),
+    }
+  );
   assert.equal(createRes.status, 201);
   const ws0 = createRes.data.workspace;
+  const customerKey = createRes.data.customerKey;
+  assert.ok(customerKey && customerKey.length >= 24);
   assert.equal(ws0.status, 'draft');
   assert.equal(ws0.draftBusiness.name, '');
   assert.doesNotMatch(JSON.stringify(ws0.draftBusiness), /Arogya/i);
+
+  // 1b. Unconfigured SARVAM_API_KEY must return explicit 503 aiUnavailable error without regex fallback
+  const prevSarvamKey = process.env.SARVAM_API_KEY;
+  delete process.env.SARVAM_API_KEY;
+  const unconfTurn = await apiJson<{ code?: string; aiUnavailable?: boolean }>(
+    `/api/demo/workspaces/${ws0.token}/setup/turn`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        message: 'My business is Glow Studio in Koregaon Park. Haircut costs 500 rupees and shaving costs 200.',
+      }),
+    }
+  );
+  assert.equal(unconfTurn.status, 503);
+  assert.equal(unconfTurn.data.aiUnavailable, true);
+  assert.equal(unconfTurn.data.code, 'UNCONFIGURED');
+
+  // Draft remains untouched after failed AI turn
+  const checkAfterUnconf = await apiJson<{ workspace: DemoWorkspace; customerKey?: string }>(
+    `/api/demo/workspaces/${ws0.token}`
+  );
+  assert.equal(checkAfterUnconf.data.workspace.draftBusiness.name, '');
+  assert.equal(checkAfterUnconf.data.customerKey, undefined);
 
   // 2. Incomplete confirm is rejected with 400
   const badConfirm = await apiJson(`/api/demo/workspaces/${ws0.token}/confirm`, {
@@ -1166,19 +1194,140 @@ test('Temporary voice-setup demo workspace lifecycle is completely isolated from
   });
   assert.equal(badConfirm.status, 400);
 
-  // 3. Multi-turn voice setup turns build a distinct business
-  const turn1 = await apiJson<{ workspace: DemoWorkspace }>(
-    `/api/demo/workspaces/${ws0.token}/setup/turn`,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        message:
-          'My business name is BloomBake Studio located at MG Road, Pune. We offer Belgian Chocolate Cake for Rs. 1,200, and for order we collect customer name and mobile number.',
-      }),
+  // 3. Conversational Sarvam 105B turn builds BloomBake Studio + queues suggestion
+  const realFetch = globalThis.fetch;
+  process.env.SARVAM_API_KEY = 'mock_sarvam_setup_api_key';
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === SARVAM_CHAT_COMPLETIONS_ENDPOINT) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: 'provide_details',
+                  detected_language: 'en',
+                  business_patch: {
+                    name: 'BloomBake Studio',
+                    category: 'Food & Bakery',
+                    tagline: 'Artisanal cakes on MG Road',
+                    description: 'Custom bakery on MG Road, Pune offering signature celebration cakes.',
+                    address: 'MG Road, Pune',
+                    phone: null,
+                    supported_languages: ['en', 'hi'],
+                    operating_hours_summary: null,
+                    services_upsert: [
+                      {
+                        name: 'Belgian Chocolate Cake',
+                        description: 'Rich dark chocolate celebration cake',
+                        duration: '',
+                        price: '1200',
+                        keywords: ['chocolate', 'cake'],
+                      },
+                    ],
+                    services_remove_names: [],
+                    faqs_upsert: [],
+                    faqs_remove_questions: [],
+                    request_types_upsert: [
+                      {
+                        name: 'Cake Order',
+                        description: 'Place a cake order',
+                        keywords: ['cake', 'order', 'place'],
+                        fields: [
+                          { key: 'customer_name', label: 'Customer Name', type: 'text', required: true },
+                          { key: 'mobile_number', label: 'Mobile Number', type: 'phone', required: true },
+                        ],
+                      },
+                    ],
+                    callback_sla_text: null,
+                  },
+                  suggested_faqs: [
+                    {
+                      question: 'Do you make eggless cakes?',
+                      answer: 'Yes, all cakes can be prepared 100% eggless on request.',
+                      keywords: ['eggless'],
+                    },
+                  ],
+                  suggested_fields: [
+                    {
+                      workflow_name: 'Cake Order',
+                      key: 'cake_message',
+                      label: 'Message on Cake',
+                      type: 'text',
+                      required: false,
+                    },
+                  ],
+                  assistant_reply:
+                    'Saved BloomBake Studio on MG Road, Pune with Belgian Chocolate Cake (Rs. 1,200) and your Cake Order workflow. Review the optional suggestions above when ready!',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
     }
-  );
-  assert.equal(turn1.status, 200);
-  assert.equal(turn1.data.workspace.draftBusiness.name, 'BloomBake Studio');
+    return realFetch(input as RequestInfo | URL, init);
+  }) as typeof fetch;
+
+  try {
+    const turn1 = await apiJson<{ workspace: DemoWorkspace }>(
+      `/api/demo/workspaces/${ws0.token}/setup/turn`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          message:
+            'My business name is BloomBake Studio located at MG Road, Pune. We offer Belgian Chocolate Cake for Rs. 1,200, and for order we collect customer name and mobile number.',
+        }),
+      }
+    );
+    assert.equal(turn1.status, 200);
+    assert.equal(turn1.data.workspace.draftBusiness.name, 'BloomBake Studio');
+    assert.equal(turn1.data.workspace.draftBusiness.services[0]?.price, 'Rs. 1200');
+    assert.equal(turn1.data.workspace.pendingSuggestions.faqs.length, 1);
+    assert.equal(turn1.data.workspace.pendingSuggestions.fields.length, 1);
+    assert.equal(turn1.data.workspace.draftBusiness.faqs.length, 0);
+
+    // Accept FAQ suggestion & dismiss field suggestion
+    const acceptFaq = await apiJson<{ workspace: DemoWorkspace }>(
+      `/api/demo/workspaces/${ws0.token}/setup/suggestions/accept`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'faq',
+          id: turn1.data.workspace.pendingSuggestions.faqs[0].id,
+          answer: 'Yes, 100% eggless cakes are available on request.',
+        }),
+      }
+    );
+    assert.equal(acceptFaq.status, 200);
+    assert.equal(acceptFaq.data.workspace.draftBusiness.faqs.length, 1);
+    assert.equal(
+      acceptFaq.data.workspace.draftBusiness.faqs[0].answer,
+      'Yes, 100% eggless cakes are available on request.'
+    );
+
+    const dismissField = await apiJson<{ workspace: DemoWorkspace }>(
+      `/api/demo/workspaces/${ws0.token}/setup/suggestions/dismiss`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: 'field',
+          id: turn1.data.workspace.pendingSuggestions.fields[0].id,
+        }),
+      }
+    );
+    assert.equal(dismissField.status, 200);
+    assert.equal(dismissField.data.workspace.pendingSuggestions.fields.length, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+    if (prevSarvamKey !== undefined) {
+      process.env.SARVAM_API_KEY = prevSarvamKey;
+    } else {
+      delete process.env.SARVAM_API_KEY;
+    }
+  }
 
   // Permanent Arogya business stays completely untouched
   const permBizCheck = await apiJson<{ business: BusinessConfig }>('/api/business');
@@ -1191,26 +1340,38 @@ test('Temporary voice-setup demo workspace lifecycle is completely isolated from
   );
   assert.equal(confirmRes.status, 200);
   assert.equal(confirmRes.data.workspace.status, 'confirmed');
-  const getAfterConfirm = await apiJson<{ workspace: DemoWorkspace; requests: ServiceRequestRecord[] }>(
-    `/api/demo/workspaces/${ws0.token}`
-  );
+  const getAfterConfirm = await apiJson<{
+    workspace: DemoWorkspace;
+    requests: ServiceRequestRecord[];
+    customerKey?: string;
+  }>(`/api/demo/workspaces/${ws0.token}`);
   assert.equal(getAfterConfirm.status, 200);
   assert.equal(getAfterConfirm.data.requests.length, 0);
+  assert.equal(getAfterConfirm.data.customerKey, undefined);
 
-  // 5. Launch independent Web-Only customer session and submit a DEMO-* request
+  // 5. Launch independent Web-Only customer session (Mode B) with valid customerKey
+  const missingKeyStart = await apiJson(`/api/demo/workspaces/${ws0.token}/customer/session`, {
+    method: 'POST',
+    body: JSON.stringify({ origin: 'web', language: 'en' }),
+  });
+  assert.equal(missingKeyStart.status, 403);
+
   const startCust = await apiJson<{
     workspace: DemoWorkspace;
     business: BusinessConfig;
     session: ConversationSession;
   }>(`/api/demo/workspaces/${ws0.token}/customer/session`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({ origin: 'web', language: 'en' }),
   });
   assert.equal(startCust.status, 201);
   assert.equal(startCust.data.business.name, 'BloomBake Studio');
+  assert.equal(startCust.data.workspace.origin, 'web');
 
   await apiJson(`/api/demo/workspaces/${ws0.token}/customer/message`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({
       message: 'Place cake order',
       requestTypeId: startCust.data.business.requestTypes[0].id,
@@ -1218,6 +1379,7 @@ test('Temporary voice-setup demo workspace lifecycle is completely isolated from
   });
   await apiJson(`/api/demo/workspaces/${ws0.token}/customer/fields`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({
       fields: {
         customer_name: 'Neha Joshi',
@@ -1229,6 +1391,7 @@ test('Temporary voice-setup demo workspace lifecycle is completely isolated from
     `/api/demo/workspaces/${ws0.token}/customer/message`,
     {
       method: 'POST',
+      headers: { 'x-bolodesk-customer-key': customerKey },
       body: JSON.stringify({ message: 'Confirm', action: 'confirm' }),
     }
   );
@@ -1273,6 +1436,7 @@ test('Temporary voice-setup demo workspace lifecycle is completely isolated from
     `/api/demo/workspaces/${ws0.token}/customer/message`,
     {
       method: 'POST',
+      headers: { 'x-bolodesk-customer-key': customerKey },
       body: JSON.stringify({ message: 'Hello?' }),
     }
   );
@@ -1296,19 +1460,73 @@ test('Temporary voice-setup demo workspace lifecycle is completely isolated from
   assert.equal(permReqsFinal.data.requests.length, initialPermCount);
 });
 
-test('Mobile + Desktop SSE Live Monitor mirrors customer messages, language switches, requests, Last-Event-ID replay, and enforces observer/origin lock', async () => {
+test('Mobile + Desktop SSE Live Monitor mirrors customer messages, language switches, requests, Last-Event-ID replay, and enforces capability token + origin lock', async () => {
   // 1. Setup & confirm workspace
-  const createRes = await apiJson<{ workspace: DemoWorkspace }>('/api/demo/workspaces', {
-    method: 'POST',
-    body: JSON.stringify({ language: 'en' }),
-  });
+  const createRes = await apiJson<{ workspace: DemoWorkspace; customerKey: string }>(
+    '/api/demo/workspaces',
+    {
+      method: 'POST',
+      body: JSON.stringify({ language: 'en' }),
+    }
+  );
   const token = createRes.data.workspace.token;
+  const customerKey = createRes.data.customerKey;
 
-  await apiJson(`/api/demo/workspaces/${token}/setup/turn`, {
-    method: 'POST',
+  await apiJson(`/api/demo/workspaces/${token}/draft`, {
+    method: 'PUT',
     body: JSON.stringify({
-      message:
-        'My business name is ZenFit Studio located at Baner, Pune. We offer Yoga Trial for Rs. 250, and for booking we collect customer name and mobile number.',
+      draftBusiness: {
+        ...createRes.data.workspace.draftBusiness,
+        name: 'ZenFit Studio',
+        category: 'Fitness & Yoga',
+        description: 'Yoga and mindfulness classes in Baner, Pune.',
+        address: 'Baner, Pune',
+        services: [
+          {
+            id: 'srv_yoga',
+            name: 'Yoga Trial',
+            description: 'First trial yoga session',
+            duration: '60 mins',
+            price: 'Rs. 250',
+            keywords: ['yoga', 'trial'],
+          },
+        ],
+        requestTypes: [
+          {
+            id: 'req_yoga',
+            name: 'Yoga Booking',
+            description: 'Book a yoga session',
+            keywords: ['book', 'session', 'yoga'],
+            confirmationLabel: 'Yoga Booking',
+            fields: [
+              {
+                key: 'customer_name',
+                label: 'Customer Name',
+                type: 'text',
+                required: true,
+                placeholder: 'Enter name',
+                options: [],
+                promptEn: 'Your name?',
+                promptHi: 'आपका नाम?',
+                promptHinglish: 'Aapka naam?',
+                promptMr: 'तुमचे नाव?',
+              },
+              {
+                key: 'mobile_number',
+                label: 'Mobile Number',
+                type: 'phone',
+                required: true,
+                placeholder: 'Mobile number',
+                options: [],
+                promptEn: 'Your mobile number?',
+                promptHi: 'आपका मोबाइल नंबर?',
+                promptHinglish: 'Aapka mobile number?',
+                promptMr: 'तुमचा मोबाईल नंबर?',
+              },
+            ],
+          },
+        ],
+      },
     }),
   });
   const confirmRes = await apiJson<{ workspace: DemoWorkspace }>(
@@ -1317,38 +1535,57 @@ test('Mobile + Desktop SSE Live Monitor mirrors customer messages, language swit
   );
   assert.equal(confirmRes.status, 200);
 
-  // 2. Start mobile customer session -> origin locks to 'mobile'
+  // Desktop opens Live Monitor -> locks origin to 'mobile' before phone even scans QR
+  const monRes = await apiJson<{ workspace: DemoWorkspace }>(
+    `/api/demo/workspaces/${token}/monitor`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  assert.equal(monRes.status, 200);
+  assert.equal(monRes.data.workspace.origin, 'mobile');
+
+  // 2. Start mobile customer session with capability token
   const mobStart = await apiJson<{
     workspace: DemoWorkspace;
     business: BusinessConfig;
     session: ConversationSession;
   }>(`/api/demo/workspaces/${token}/customer/session`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({ origin: 'mobile', language: 'en' }),
   });
   assert.equal(mobStart.status, 201);
   assert.equal(mobStart.data.workspace.origin, 'mobile');
 
-  // Observer caller and web caller cannot start or mutate mobile session (403)
+  // Capability & observer guards:
+  // (a) observer header rejected even if key supplied
   const observerBlockedStart = await apiJson(`/api/demo/workspaces/${token}/customer/session`, {
     method: 'POST',
-    headers: { 'x-bolodesk-role': 'observer' },
-    body: JSON.stringify({ origin: 'web' }),
+    headers: { 'x-bolodesk-role': 'observer', 'x-bolodesk-customer-key': customerKey },
+    body: JSON.stringify({ origin: 'mobile' }),
   });
   assert.equal(observerBlockedStart.status, 403);
 
+  // (b) missing or wrong capability key rejected (403) even without observer header
+  const noKeyMsg = await apiJson(`/api/demo/workspaces/${token}/customer/message`, {
+    method: 'POST',
+    body: JSON.stringify({ message: 'Should fail without key' }),
+  });
+  assert.equal(noKeyMsg.status, 403);
+
+  const wrongKeyMsg = await apiJson(`/api/demo/workspaces/${token}/customer/message`, {
+    method: 'POST',
+    headers: { 'x-bolodesk-customer-key': 'wrong_key_123' },
+    body: JSON.stringify({ message: 'Should fail with wrong key' }),
+  });
+  assert.equal(wrongKeyMsg.status, 403);
+
+  // (c) web origin conflict rejected (403) even with valid customerKey
   const webOriginConflict = await apiJson(`/api/demo/workspaces/${token}/customer/session`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({ origin: 'web' }),
   });
   assert.equal(webOriginConflict.status, 403);
-
-  const observerBlockedMsg = await apiJson(`/api/demo/workspaces/${token}/customer/message`, {
-    method: 'POST',
-    headers: { 'x-bolodesk-role': 'observer' },
-    body: JSON.stringify({ message: 'Should fail' }),
-  });
-  assert.equal(observerBlockedMsg.status, 403);
 
   // 3. Open live SSE subscription from Desktop monitor
   const sseAbort = new AbortController();
@@ -1395,10 +1632,12 @@ test('Mobile + Desktop SSE Live Monitor mirrors customer messages, language swit
   // 4. Perform mobile customer language switch, field collection & request submission
   await apiJson(`/api/demo/workspaces/${token}/customer/language`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({ language: 'hi' }),
   });
   await apiJson(`/api/demo/workspaces/${token}/customer/message`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({
       message: 'Book session',
       requestTypeId: mobStart.data.business.requestTypes[0].id,
@@ -1406,12 +1645,14 @@ test('Mobile + Desktop SSE Live Monitor mirrors customer messages, language swit
   });
   await apiJson(`/api/demo/workspaces/${token}/customer/fields`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({
       fields: { customer_name: 'Karan Mehta', mobile_number: '9811122334' },
     }),
   });
   await apiJson(`/api/demo/workspaces/${token}/customer/message`, {
     method: 'POST',
+    headers: { 'x-bolodesk-customer-key': customerKey },
     body: JSON.stringify({ message: 'Confirm', action: 'confirm' }),
   });
 
@@ -1448,6 +1689,25 @@ test('Mobile + Desktop SSE Live Monitor mirrors customer messages, language swit
   }
   assert.match(replayText, /event: request\.created/);
   replayAbort.abort();
+
+  // Reconnect with latest Last-Event-ID (no missed events) still emits a fresh snapshot frame
+  const latestSeq = seqs[seqs.length - 1];
+  const snapReconnectAbort = new AbortController();
+  const snapReconnectRes = await fetch(`${baseUrl}/api/demo/workspaces/${token}/events`, {
+    headers: { 'Last-Event-ID': String(latestSeq) },
+    signal: snapReconnectAbort.signal,
+  });
+  assert.equal(snapReconnectRes.status, 200);
+  const snapReader = snapReconnectRes.body!.getReader();
+  let snapText = '';
+  const snapDeadline = Date.now() + 2000;
+  while (Date.now() < snapDeadline && !snapText.includes('event: snapshot')) {
+    const chunk = await snapReader.read();
+    if (chunk.done) break;
+    snapText += decoder.decode(chunk.value, { stream: true });
+  }
+  assert.match(snapText, /event: snapshot/);
+  snapReconnectAbort.abort();
 
   // Cleanup ended workspace immediately
   await apiJson(`/api/demo/workspaces/${token}/end`, { method: 'POST', body: JSON.stringify({}) });

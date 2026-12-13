@@ -105,30 +105,34 @@ export function subscribeDemoEvents(
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
+  res.socket?.setNoDelay?.(true);
   if (typeof res.flushHeaders === 'function') {
     res.flushHeaders();
   }
 
-  res.write('retry: 2000\n\n');
+  res.write('retry: 2000\n: connected\n\n');
 
   const rawLastId = Array.isArray(lastEventIdHeader)
     ? lastEventIdHeader[0]
     : lastEventIdHeader;
   const parsedLastSeq = rawLastId ? Number.parseInt(rawLastId.trim(), 10) : Number.NaN;
 
-  let replayed = false;
+  let replayedEvents = false;
   if (Number.isFinite(parsedLastSeq) && parsedLastSeq > 0 && channel.history.length > 0) {
     const oldestBufferedSeq = channel.history[0].seq;
-    if (parsedLastSeq >= oldestBufferedSeq - 1) {
+    const latestBufferedSeq = channel.history[channel.history.length - 1].seq;
+    if (parsedLastSeq >= oldestBufferedSeq - 1 && parsedLastSeq <= latestBufferedSeq) {
       const missed = channel.history.filter((ev) => ev.seq > parsedLastSeq);
-      for (const ev of missed) {
-        writeSseFrame(res, ev);
+      if (missed.length > 0) {
+        for (const ev of missed) {
+          writeSseFrame(res, ev);
+        }
+        replayedEvents = true;
       }
-      replayed = true;
     }
   }
 
-  if (!replayed) {
+  if (!replayedEvents) {
     const snap = buildSnapshot();
     const snapshotEvent: DemoSSEEvent = {
       seq: channel.nextSeq,

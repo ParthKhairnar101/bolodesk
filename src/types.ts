@@ -198,6 +198,31 @@ export interface VoiceSetupMessage {
   timestamp: string;
 }
 
+export interface SuggestedFaqItem {
+  id: string;
+  question: string;
+  answer: string;
+  answerHi?: string;
+  answerHinglish?: string;
+  answerMr?: string;
+  keywords: string[];
+}
+
+export interface SuggestedFieldItem {
+  id: string;
+  workflowName: string;
+  key: string;
+  label: string;
+  type: FieldType;
+  required: boolean;
+  options: string[];
+}
+
+export interface DemoPendingSuggestions {
+  faqs: SuggestedFaqItem[];
+  fields: SuggestedFieldItem[];
+}
+
 export interface DemoWorkspace {
   id: string;
   token: string;
@@ -207,6 +232,7 @@ export interface DemoWorkspace {
   draftBusiness: BusinessConfig;
   setupMessages: VoiceSetupMessage[];
   missingFields: string[];
+  pendingSuggestions: DemoPendingSuggestions;
   confirmedBusiness: BusinessConfig | null;
   activeConversationId: string | null;
   createdAt: string;

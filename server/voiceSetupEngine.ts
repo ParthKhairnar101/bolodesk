@@ -7,6 +7,7 @@ import {
 } from './semanticInterpreter.ts';
 import type {
   BusinessConfig,
+  DemoPendingSuggestions,
   DemoWorkspace,
   FaqItem,
   FieldType,
@@ -14,21 +15,32 @@ import type {
   RequestFieldConfig,
   RequestTypeConfig,
   ServiceItem,
+  SuggestedFaqItem,
+  SuggestedFieldItem,
   SupportedLanguage,
   VoiceSetupMessage,
 } from './types.ts';
-import { detectLanguageFromText, extractPhone } from './workflowEngine.ts';
 
-const VOICE_SETUP_TIMEOUT_MS = 25_000;
-const DAYS_OF_WEEK = [
-  'Monday',
-  'Tuesday',
-  'Wednesday',
-  'Thursday',
-  'Friday',
-  'Saturday',
-  'Sunday',
-] as const;
+const VOICE_SETUP_TIMEOUT_MS = 30_000;
+const VOICE_SETUP_MAX_TOKENS = 4096;
+
+export type VoiceSetupErrorCode =
+  | 'UNCONFIGURED'
+  | 'TIMEOUT'
+  | 'UPSTREAM_ERROR'
+  | 'INVALID_OUTPUT';
+
+export class VoiceSetupError extends Error {
+  public readonly code: VoiceSetupErrorCode;
+  public readonly statusCode: number;
+
+  constructor(message: string, code: VoiceSetupErrorCode, statusCode = 502) {
+    super(message);
+    this.name = 'VoiceSetupError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
 
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
@@ -53,6 +65,9 @@ export interface VoiceSetupServicePatch {
 export interface VoiceSetupFaqPatch {
   question: string;
   answer: string;
+  answerHi?: string | null;
+  answerHinglish?: string | null;
+  answerMr?: string | null;
   keywords?: string[];
 }
 
@@ -61,10 +76,25 @@ export interface VoiceSetupRequestTypePatch {
   description?: string;
   keywords?: string[];
   fields?: VoiceSetupFieldPatch[];
+  remove_field_keys?: string[];
+}
+
+export interface VoiceSetupSuggestedFieldPatch {
+  workflow_name: string;
+  key?: string;
+  label: string;
+  type?: FieldType;
+  required?: boolean;
+  options?: string[];
 }
 
 export interface VoiceSetupInterpretation {
-  intent: 'provide_details' | 'correction' | 'question' | 'ready_for_review';
+  intent:
+    | 'provide_details'
+    | 'correction'
+    | 'question_or_advice'
+    | 'suggest_items'
+    | 'ready_for_review';
   detected_language: SupportedLanguage;
   business_patch: {
     name?: string | null;
@@ -83,20 +113,36 @@ export interface VoiceSetupInterpretation {
     services_upsert?: VoiceSetupServicePatch[];
     services_remove_names?: string[];
     faqs_upsert?: VoiceSetupFaqPatch[];
+    faqs_remove_questions?: string[];
     request_types_upsert?: VoiceSetupRequestTypePatch[];
     callback_sla_text?: string | null;
   };
+  suggested_faqs?: VoiceSetupFaqPatch[];
+  suggested_fields?: VoiceSetupSuggestedFieldPatch[];
   assistant_reply: string;
 }
 
-const VOICE_SETUP_SCHEMA = {
+export const VOICE_SETUP_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['intent', 'detected_language', 'business_patch', 'assistant_reply'],
+  required: [
+    'intent',
+    'detected_language',
+    'business_patch',
+    'suggested_faqs',
+    'suggested_fields',
+    'assistant_reply',
+  ],
   properties: {
     intent: {
       type: 'string',
-      enum: ['provide_details', 'correction', 'question', 'ready_for_review'],
+      enum: [
+        'provide_details',
+        'correction',
+        'question_or_advice',
+        'suggest_items',
+        'ready_for_review',
+      ],
     },
     detected_language: {
       type: 'string',
@@ -117,6 +163,7 @@ const VOICE_SETUP_SCHEMA = {
         'services_upsert',
         'services_remove_names',
         'faqs_upsert',
+        'faqs_remove_questions',
         'request_types_upsert',
         'callback_sla_text',
       ],
@@ -169,20 +216,34 @@ const VOICE_SETUP_SCHEMA = {
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['question', 'answer', 'keywords'],
+            required: [
+              'question',
+              'answer',
+              'answerHi',
+              'answerHinglish',
+              'answerMr',
+              'keywords',
+            ],
             properties: {
               question: { type: 'string' },
               answer: { type: 'string' },
+              answerHi: { type: ['string', 'null'] },
+              answerHinglish: { type: ['string', 'null'] },
+              answerMr: { type: ['string', 'null'] },
               keywords: { type: 'array', items: { type: 'string' } },
             },
           },
+        },
+        faqs_remove_questions: {
+          type: 'array',
+          items: { type: 'string' },
         },
         request_types_upsert: {
           type: 'array',
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['name', 'description', 'keywords', 'fields'],
+            required: ['name', 'description', 'keywords', 'fields', 'remove_field_keys'],
             properties: {
               name: { type: 'string' },
               description: { type: 'string' },
@@ -205,10 +266,49 @@ const VOICE_SETUP_SCHEMA = {
                   },
                 },
               },
+              remove_field_keys: {
+                type: 'array',
+                items: { type: 'string' },
+              },
             },
           },
         },
         callback_sla_text: { type: ['string', 'null'] },
+      },
+    },
+    suggested_faqs: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['question', 'answer', 'answerHi', 'answerHinglish', 'answerMr', 'keywords'],
+        properties: {
+          question: { type: 'string' },
+          answer: { type: 'string' },
+          answerHi: { type: ['string', 'null'] },
+          answerHinglish: { type: ['string', 'null'] },
+          answerMr: { type: ['string', 'null'] },
+          keywords: { type: 'array', items: { type: 'string' } },
+        },
+      },
+    },
+    suggested_fields: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['workflow_name', 'key', 'label', 'type', 'required', 'options'],
+        properties: {
+          workflow_name: { type: 'string' },
+          key: { type: 'string' },
+          label: { type: 'string' },
+          type: {
+            type: 'string',
+            enum: ['text', 'phone', 'date', 'time', 'select', 'address'],
+          },
+          required: { type: 'boolean' },
+          options: { type: 'array', items: { type: 'string' } },
+        },
       },
     },
     assistant_reply: { type: 'string' },
@@ -248,6 +348,28 @@ function slugifyKey(label: string): string {
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '') || 'detail'
   );
+}
+
+export function normalizeDisplayPrice(raw: string | undefined | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  // Match patterns like "500", "500 rupees", "500 rs", "₹ 500", "rs.500", "inr 1,200 onwards"
+  const match = trimmed.match(
+    /^(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)\s*(?:rs\.?|rupees|rupaye|रुपये|inr)?(.*)$/i
+  );
+  if (match && match[1]) {
+    const amount = match[1].replace(/\s+/g, '');
+    const suffix = (match[2] || '').trim();
+    if (/^(onwards|per\b|\/|-|$)/i.test(suffix) || !suffix) {
+      return suffix ? `Rs. ${amount} ${suffix}` : `Rs. ${amount}`;
+    }
+  }
+  if (/^₹\s*/.test(trimmed)) {
+    return trimmed.replace(/^₹\s*/, 'Rs. ');
+  }
+  return trimmed;
 }
 
 export function inferFieldType(label: string, explicitType?: string): FieldType {
@@ -410,256 +532,6 @@ export function computeMissingSetupFields(draft: BusinessConfig): string[] {
   return missing;
 }
 
-function parseTimeTokenTo24h(rawHour: string, rawMin: string | undefined, mer: string | undefined): string | null {
-  let hour = Number.parseInt(rawHour, 10);
-  const minute = rawMin ? Number.parseInt(rawMin, 10) : 0;
-  if (!Number.isFinite(hour) || !Number.isFinite(minute) || minute < 0 || minute > 59) {
-    return null;
-  }
-  const lowerMer = (mer || '').toLowerCase();
-  if (lowerMer === 'pm' && hour < 12) hour += 12;
-  if (lowerMer === 'am' && hour === 12) hour = 0;
-  if (hour < 0 || hour > 23) return null;
-  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-}
-
-function extractHoursFromUtterance(text: string): OperatingHour[] | null {
-  const timeRangeMatch =
-    text.match(
-      /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:to|-|–|till)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i
-    ) || null;
-  if (!timeRangeMatch) return null;
-
-  const open = parseTimeTokenTo24h(timeRangeMatch[1], timeRangeMatch[2], timeRangeMatch[3]);
-  const close = parseTimeTokenTo24h(timeRangeMatch[4], timeRangeMatch[5], timeRangeMatch[6]);
-  if (!open || !close || open >= close) {
-    return null;
-  }
-
-  const lower = text.toLowerCase();
-  const sundayClosed = /sunday\s+closed|closed\s+on\s+sunday|mon(?:day)?\s*(?:to|-|–)\s*sat(?:urday)?/i.test(
-    lower
-  );
-
-  return DAYS_OF_WEEK.map((day) => ({
-    day,
-    open,
-    close,
-    closed: day === 'Sunday' ? sundayClosed : false,
-  }));
-}
-
-function extractCustomerFieldLabels(text: string): VoiceSetupFieldPatch[] {
-  const fields: VoiceSetupFieldPatch[] = [];
-  const lower = text.toLowerCase();
-  if (/\b(name|naam|नाव)\b/.test(lower)) {
-    fields.push({ key: 'customer_name', label: 'Customer Name', type: 'text', required: true });
-  }
-  if (/\b(mobile|phone|number|contact|नंबर|मोबाईल)\b/.test(lower)) {
-    fields.push({ key: 'mobile_number', label: 'Mobile Number', type: 'phone', required: true });
-  }
-  if (/\b(service|treatment|item|order item|package)\b/.test(lower)) {
-    fields.push({ key: 'service_name', label: 'Service Needed', type: 'select', required: true });
-  }
-  if (/\b(address|location|delivery address|पत्ता)\b/.test(lower) && /\bcollect|ask|need|details|address|delivery\b/.test(lower)) {
-    fields.push({ key: 'address', label: 'Address', type: 'address', required: true });
-  }
-  if (/\b(date|day|tarikh|तारीख)\b/.test(lower)) {
-    fields.push({ key: 'preferred_date', label: 'Preferred Date', type: 'date', required: true });
-  }
-  if (/\b(time|slot|timing|baje|वेळ|समय)\b/.test(lower) && /\bcollect|ask|prefer|slot|booking|appointment|visit\b/.test(lower)) {
-    fields.push({ key: 'preferred_time', label: 'Preferred Time', type: 'time', required: true });
-  }
-  if (/\b(note|notes|symptom|issue|problem|remarks)\b/.test(lower)) {
-    fields.push({ key: 'notes', label: 'Notes', type: 'text', required: false });
-  }
-  return fields;
-}
-
-export function interpretVoiceSetupDeterministically(
-  workspace: DemoWorkspace,
-  ownerUtterance: string
-): VoiceSetupInterpretation {
-  const text = ownerUtterance.trim();
-  const draft = workspace.draftBusiness;
-  const detectedLang = detectLanguageFromText(
-    text,
-    workspace.setupLanguage,
-    ['en', 'hi', 'hinglish', 'mr']
-  );
-
-  const patch: VoiceSetupInterpretation['business_patch'] = {
-    services_upsert: [],
-    services_remove_names: [],
-    faqs_upsert: [],
-    request_types_upsert: [],
-  };
-
-  let intent: VoiceSetupInterpretation['intent'] = 'provide_details';
-  const lower = text.toLowerCase();
-
-  if (/\b(change|update|rename|replace|fix|correct|actually|instead|badal|बदला|बदल)\b/.test(lower)) {
-    intent = 'correction';
-  } else if (/^(ready|done|looks good|confirm|review|let us review|finish)$/i.test(text)) {
-    intent = 'ready_for_review';
-  }
-
-  // 1. Business Name extraction
-  const nameMatch =
-    text.match(
-      /(?:business name is|my business is called|my business name is|our business is|this is|call(?:ed)?|we are|shop name is|clinic name is|salon name is|studio name is)\s+["“']?([A-Za-z0-9\u0900-\u097F&'()., -]{2,60}?)["”']?(?=\s*(?:[,.;\n]|which|located\s+(?:at|in)|based\s+(?:at|in)|situated\s+(?:at|in)|and\s+(?:we|it|located|our|open|timing|phone|mobile|offer|collect|address)|in\s+[A-Z]|$))/i
-    ) || null;
-  if (nameMatch?.[1]) {
-    patch.name = nameMatch[1].trim();
-  }
-
-  // 2. Category heuristics (only explicit matches)
-  if (/\b(salon|parlour|parlor|haircut|grooming|spa)\b/i.test(lower)) {
-    patch.category = 'Salon & Wellness';
-  } else if (/\b(clinic|dental|doctor|health|diagnostic|physio|pharmacy)\b/i.test(lower)) {
-    patch.category = 'Healthcare & Clinic';
-  } else if (/\b(bakery|cake|cafe|restaurant|tiffin|catering|kitchen)\b/i.test(lower)) {
-    patch.category = 'Food & Bakery';
-  } else if (/\b(repair|service center|appliance|plumb|electric|cleaning|maintenance)\b/i.test(lower)) {
-    patch.category = 'Home Services & Repair';
-  } else if (/\b(tuition|coaching|academy|classes|training)\b/i.test(lower)) {
-    patch.category = 'Education & Coaching';
-  } else if (/\b(pet|vet|grooming|kennel)\b/i.test(lower)) {
-    patch.category = 'Pet Care & Veterinary';
-  } else if (/\b(studio|photography|design|agency)\b/i.test(lower)) {
-    patch.category = 'Professional Services';
-  }
-
-  // 3. Phone extraction (only if explicitly spoken by owner)
-  const phoneContext = /(?:phone|mobile|contact|call|number|whatsapp|नंबर|मोबाईल|फोन)/i.test(lower);
-  if (phoneContext) {
-    const phone = extractPhone(text);
-    if (phone) {
-      patch.phone = phone;
-    }
-  }
-
-  // 4. Address / location extraction
-  const addrMatch =
-    text.match(
-      /(?:located at|located in|address is|we are at|we are in|situated at|based in|at)\s+([A-Za-z0-9\u0900-\u097F#,/ -]{4,90}?)(?=\s*(?:[.;\n]|open|timing|hours|phone|mobile|service|offer|collect|$))/i
-    ) || null;
-  if (addrMatch?.[1] && !/^(morning|afternoon|evening|the moment)$/i.test(addrMatch[1].trim())) {
-    patch.address = addrMatch[1].trim();
-  }
-
-  // 5. Operating hours extraction (only when explicit time range is spoken)
-  const hours = extractHoursFromUtterance(text);
-  if (hours) {
-    patch.operating_hours_summary = hours;
-  }
-
-  // 6. Description extraction from natural summary clauses (never invent facts)
-  const descMatch =
-    text.match(/(?:we offer|we provide|we specialize in|description is|about us[: ]+)\s+([^.\n]{8,180})/i) ||
-    null;
-  if (descMatch?.[1]) {
-    patch.description = descMatch[1].trim();
-  } else if (!draft.description.trim() && text.length >= 18 && intent !== 'ready_for_review') {
-    // Only synthesize concise description directly from what owner actually stated if business info is present
-    if (patch.name || patch.category || /offer|service|book|order|clinic|salon|bakery|repair/i.test(lower)) {
-      patch.description = text.slice(0, 220);
-    }
-  }
-
-  // 7. Service price removal or correction / upsert
-  const removeServiceMatch = text.match(/\bremove\s+(?:service\s+)?([A-Za-z0-9\u0900-\u097F &/-]{2,50})/i);
-  if (removeServiceMatch?.[1]) {
-    patch.services_remove_names!.push(removeServiceMatch[1].trim());
-  }
-
-  // Parse service clauses like "Haircut for Rs 300", "Facial - Rs 1200 (45 mins)", "Haircut price to Rs 500"
-  const priceChangeMatch = text.match(
-    /(?:change|update|set)\s+([A-Za-z0-9\u0900-\u097F &/-]{2,50}?)\s+(?:price|fee|cost|rate)\s+(?:to|as)\s+((?:rs\.?|inr|₹)?\s*\d+(?:,\d+)*(?:\s*(?:onwards|\/-)?)?)/i
-  );
-  if (priceChangeMatch) {
-    const rawPrice = priceChangeMatch[2].trim();
-    const normalizedPrice = /^(rs|₹|inr)/i.test(rawPrice) ? rawPrice : `Rs. ${rawPrice}`;
-    patch.services_upsert!.push({
-      name: priceChangeMatch[1].trim(),
-      price: normalizedPrice,
-    });
-  } else {
-    const servicePatterns = text.matchAll(
-      /(?:^|[,\n;]|\band\b|\boffer\b|\bservices?(?:\s+include|\s+are)?[: ]+)\s*([A-Za-z][A-Za-z0-9 &/-]{2,40}?)\s*(?:for|at|-|:|costs?|is)?\s*(?:(rs\.?|₹|inr)\s*(\d+(?:,\d+)*)(?:\s*(?:\(?(\d+\s*(?:min|mins|minutes|hr|hour|hours))\)?))?)/gi
-    );
-    for (const m of servicePatterns) {
-      const sName = m[1]
-        .replace(/^(?:we\s+offer|services?\s+(?:are|include)|and)\s+/i, '')
-        .trim();
-      const amount = m[3]?.trim();
-      if (sName && amount) {
-        patch.services_upsert!.push({
-          name: sName,
-          price: `Rs. ${amount}`,
-          ...(m[4] ? { duration: m[4].trim() } : {}),
-        });
-      }
-    }
-  }
-
-  // 8. Customer request workflow & fields extraction
-  const extractedFields = extractCustomerFieldLabels(text);
-  const mentionsWorkflow =
-    /\b(appointment|booking|order|inquiry|enquiry|consultation|callback|schedule|collect|ask customers)\b/i.test(
-      lower
-    );
-  if (mentionsWorkflow || extractedFields.length > 0) {
-    let wfName = draft.requestTypes[0]?.name || 'Service Request';
-    if (/\bappointment\b/i.test(lower)) wfName = 'Appointment Booking';
-    else if (/\border\b/i.test(lower)) wfName = 'Order Request';
-    else if (/\bconsultation\b/i.test(lower)) wfName = 'Consultation Request';
-    else if (/\bbooking\b/i.test(lower)) wfName = 'Service Booking';
-    else if (/\benquiry|inquiry\b/i.test(lower)) wfName = 'Customer Inquiry';
-
-    patch.request_types_upsert!.push({
-      name: wfName,
-      description: draft.requestTypes[0]?.description || `Submit a ${wfName.toLowerCase()}`,
-      fields: extractedFields,
-    });
-  }
-
-  // Build focused reply in detectedLang based on what's still missing after patch
-  const preview = applyVoiceSetupPatch(draft, patch);
-  const missing = computeMissingSetupFields(preview);
-
-  let assistantReply = '';
-  if (missing.length === 0) {
-    if (detectedLang === 'hi') {
-      assistantReply = `बहुत बढ़िया! मैंने "${preview.name}" की जानकारी अपडेट कर दी है। आप अभी Review & Edit पर क्लिक करके पूरी प्रोफाइल जांच सकते हैं और डेमो लॉन्च कर सकते हैं।`;
-    } else if (detectedLang === 'hinglish') {
-      assistantReply = `Great! Maine "${preview.name}" ki details update kar di hain. Ab aap Review & Edit par jaakar saari fields check aur confirm kar sakte hain.`;
-    } else if (detectedLang === 'mr') {
-      assistantReply = `छान! मी "${preview.name}" ची माहिती अपडेट केली आहे. आता तुम्ही Review & Edit वर जाऊन सर्व तपशील तपासू आणि डेमो सुरू करू शकता.`;
-    } else {
-      assistantReply = `Great! I have updated the setup for "${preview.name}". You can review and edit all details below, or add more services, FAQs, and hours anytime.`;
-    }
-  } else {
-    const nextNeed = missing[0];
-    if (detectedLang === 'hi') {
-      assistantReply = `मैंने आपकी जानकारी सेव कर ली है। आगे बढ़ने के लिए कृपया ${nextNeed} बताएं।`;
-    } else if (detectedLang === 'hinglish') {
-      assistantReply = `Maine yeh details save kar li hain. Next, कृपया ${nextNeed} bata dijiye.`;
-    } else if (detectedLang === 'mr') {
-      assistantReply = `मी ही माहिती जतन केली आहे. पुढे जाण्यासाठी कृपया ${nextNeed} सांगा.`;
-    } else {
-      assistantReply = `Got it — I have saved those details. Could you also share: ${missing.slice(0, 2).join(' and ')}?`;
-    }
-  }
-
-  return {
-    intent,
-    detected_language: detectedLang,
-    business_patch: patch,
-    assistant_reply: assistantReply,
-  };
-}
-
 export function applyVoiceSetupPatch(
   current: BusinessConfig,
   patch: VoiceSetupInterpretation['business_patch']
@@ -724,27 +596,37 @@ export function applyVoiceSetupPatch(
     for (const sPatch of patch.services_upsert) {
       const sName = (sPatch.name || '').trim();
       if (!sName) continue;
+      const normalizedPrice = normalizeDisplayPrice(sPatch.price);
       const idx = next.services.findIndex((s) => s.name.trim().toLowerCase() === sName.toLowerCase());
       if (idx >= 0) {
         const existing = next.services[idx];
         next.services[idx] = {
           ...existing,
+          name: sName,
           description: sPatch.description?.trim() || existing.description,
           duration: sPatch.duration?.trim() || existing.duration,
-          price: sPatch.price?.trim() || existing.price,
+          price: normalizedPrice || existing.price,
           keywords:
             Array.isArray(sPatch.keywords) && sPatch.keywords.length > 0
-              ? Array.from(new Set([...existing.keywords, ...sPatch.keywords.map((k) => k.trim()).filter(Boolean)]))
+              ? Array.from(
+                  new Set([
+                    ...existing.keywords,
+                    ...sPatch.keywords.map((k) => k.trim()).filter(Boolean),
+                  ])
+                )
               : existing.keywords,
         };
       } else {
-        const words = sName.toLowerCase().split(/\s+/).filter((w) => w.length >= 2);
+        const words = sName
+          .toLowerCase()
+          .split(/\s+/)
+          .filter((w) => w.length >= 2);
         next.services.push({
           id: uid('srv'),
           name: sName,
           description: sPatch.description?.trim() || '',
           duration: sPatch.duration?.trim() || '',
-          price: sPatch.price?.trim() || '',
+          price: normalizedPrice,
           keywords:
             Array.isArray(sPatch.keywords) && sPatch.keywords.length > 0
               ? sPatch.keywords.map((k) => k.trim()).filter(Boolean)
@@ -754,20 +636,42 @@ export function applyVoiceSetupPatch(
     }
   }
 
+  if (Array.isArray(patch.faqs_remove_questions) && patch.faqs_remove_questions.length > 0) {
+    const removeSet = new Set(patch.faqs_remove_questions.map((q) => q.trim().toLowerCase()));
+    next.faqs = next.faqs.filter((f) => !removeSet.has(f.question.trim().toLowerCase()));
+  }
+
   if (Array.isArray(patch.faqs_upsert)) {
     for (const fPatch of patch.faqs_upsert) {
       const q = (fPatch.question || '').trim();
       const a = (fPatch.answer || '').trim();
       if (!q || !a) continue;
       const idx = next.faqs.findIndex((f) => f.question.trim().toLowerCase() === q.toLowerCase());
+      const existing = idx >= 0 ? next.faqs[idx] : null;
+      const answerHi = fPatch.answerHi?.trim() || existing?.answerHi;
+      const answerHinglish = fPatch.answerHinglish?.trim() || existing?.answerHinglish;
+      const answerMr = fPatch.answerMr?.trim() || existing?.answerMr;
+
       const item: FaqItem = {
-        id: idx >= 0 ? next.faqs[idx].id : uid('faq'),
+        id: existing ? existing.id : uid('faq'),
         question: q,
         answer: a,
+        ...(answerHi ? { answerHi } : {}),
+        ...(answerHinglish ? { answerHinglish } : {}),
+        ...(answerMr ? { answerMr } : {}),
         keywords:
           Array.isArray(fPatch.keywords) && fPatch.keywords.length > 0
-            ? fPatch.keywords.map((k) => k.trim()).filter(Boolean)
-            : q.toLowerCase().split(/\s+/).filter((w) => w.length >= 3),
+            ? Array.from(
+                new Set([
+                  ...(existing?.keywords || []),
+                  ...fPatch.keywords.map((k) => k.trim()).filter(Boolean),
+                ])
+              )
+            : existing?.keywords ||
+              q
+                .toLowerCase()
+                .split(/\s+/)
+                .filter((w) => w.length >= 3),
       };
       if (idx >= 0) next.faqs[idx] = item;
       else next.faqs.push(item);
@@ -781,18 +685,31 @@ export function applyVoiceSetupPatch(
       const existingIdx = next.requestTypes.findIndex(
         (rt) => rt.name.trim().toLowerCase() === rtName.toLowerCase()
       );
-      const targetIdx = existingIdx >= 0 ? existingIdx : next.requestTypes.length === 1 && next.requestTypes.length > 0 && /request/i.test(next.requestTypes[0].name) ? 0 : -1;
+      const targetIdx =
+        existingIdx >= 0
+          ? existingIdx
+          : next.requestTypes.length === 1 && /request|booking|appointment|order/i.test(next.requestTypes[0].name)
+            ? 0
+            : -1;
 
       const builtFields: RequestFieldConfig[] = Array.isArray(rtPatch.fields)
         ? rtPatch.fields
             .filter((f) => f && f.label && f.label.trim())
             .map((f) => buildFieldConfigFromLabel(f, next.services))
         : [];
+      const removeKeys = new Set(
+        (Array.isArray(rtPatch.remove_field_keys) ? rtPatch.remove_field_keys : [])
+          .map((k) => k.trim().toLowerCase())
+          .filter(Boolean)
+      );
 
       if (targetIdx >= 0) {
         const existingRt = next.requestTypes[targetIdx];
-        const mergedFields = [...existingRt.fields];
+        const mergedFields = existingRt.fields.filter(
+          (ef) => !removeKeys.has(ef.key.trim().toLowerCase())
+        );
         for (const nf of builtFields) {
+          if (removeKeys.has(nf.key.trim().toLowerCase())) continue;
           const fIdx = mergedFields.findIndex((ef) => ef.key === nf.key);
           if (fIdx >= 0) {
             mergedFields[fIdx] = {
@@ -825,19 +742,19 @@ export function applyVoiceSetupPatch(
               ? rtPatch.keywords.map((k) => k.trim()).filter(Boolean)
               : rtName.toLowerCase().split(/\s+/).filter(Boolean),
           confirmationLabel: rtName,
-          fields: builtFields,
+          fields: builtFields.filter((f) => !removeKeys.has(f.key.trim().toLowerCase())),
         };
         next.requestTypes.push(newRt);
       }
     }
   }
 
-  // Keep any select service field synced with services list if options were empty
+  // Keep any select service field synced with services list
   if (next.services.length > 0) {
     next.requestTypes = next.requestTypes.map((rt) => ({
       ...rt,
       fields: rt.fields.map((f) =>
-        f.key === 'service_name' && f.type === 'select'
+        (f.key === 'service_name' || f.key === 'service') && f.type === 'select'
           ? {
               ...f,
               options: next.services.map((s) => s.name),
@@ -858,37 +775,273 @@ export function applyVoiceSetupPatch(
   return next;
 }
 
+export function mergePendingSuggestions(
+  existing: DemoPendingSuggestions | undefined,
+  draft: BusinessConfig,
+  suggestedFaqs: VoiceSetupFaqPatch[] = [],
+  suggestedFields: VoiceSetupSuggestedFieldPatch[] = []
+): DemoPendingSuggestions {
+  const nextFaqs: SuggestedFaqItem[] = [...(existing?.faqs || [])];
+  const nextFields: SuggestedFieldItem[] = [...(existing?.fields || [])];
+
+  const existingFaqQs = new Set([
+    ...draft.faqs.map((f) => f.question.trim().toLowerCase()),
+    ...nextFaqs.map((f) => f.question.trim().toLowerCase()),
+  ]);
+
+  for (const sf of suggestedFaqs) {
+    const q = (sf.question || '').trim();
+    const a = (sf.answer || '').trim();
+    if (!q || !a || existingFaqQs.has(q.toLowerCase())) continue;
+    existingFaqQs.add(q.toLowerCase());
+    nextFaqs.push({
+      id: uid('sfaq'),
+      question: q,
+      answer: a,
+      ...(sf.answerHi?.trim() ? { answerHi: sf.answerHi.trim() } : {}),
+      ...(sf.answerHinglish?.trim() ? { answerHinglish: sf.answerHinglish.trim() } : {}),
+      ...(sf.answerMr?.trim() ? { answerMr: sf.answerMr.trim() } : {}),
+      keywords:
+        Array.isArray(sf.keywords) && sf.keywords.length > 0
+          ? sf.keywords.map((k) => k.trim()).filter(Boolean)
+          : q.toLowerCase().split(/\s+/).filter((w) => w.length >= 3),
+    });
+  }
+
+  const existingFieldKeys = new Set<string>();
+  for (const rt of draft.requestTypes) {
+    for (const f of rt.fields) {
+      existingFieldKeys.add(`${rt.name.trim().toLowerCase()}::${f.key.trim().toLowerCase()}`);
+    }
+  }
+  for (const pf of nextFields) {
+    existingFieldKeys.add(`${pf.workflowName.trim().toLowerCase()}::${pf.key.trim().toLowerCase()}`);
+  }
+
+  for (const sField of suggestedFields) {
+    const label = (sField.label || '').trim();
+    if (!label) continue;
+    const workflowName = (sField.workflow_name || '').trim() || draft.requestTypes[0]?.name || 'Service Booking';
+    const type = inferFieldType(label, sField.type);
+    const key = sField.key?.trim() ? slugifyKey(sField.key) : slugifyKey(label);
+    const sig = `${workflowName.toLowerCase()}::${key.toLowerCase()}`;
+    if (existingFieldKeys.has(sig)) continue;
+    existingFieldKeys.add(sig);
+    nextFields.push({
+      id: uid('sfld'),
+      workflowName,
+      key,
+      label,
+      type,
+      required: Boolean(sField.required),
+      options: Array.isArray(sField.options)
+        ? sField.options.map((o) => o.trim()).filter(Boolean)
+        : [],
+    });
+  }
+
+  return {
+    faqs: nextFaqs,
+    fields: nextFields,
+  };
+}
+
+export function acceptSuggestedFaqInWorkspace(
+  workspace: DemoWorkspace,
+  suggestionId: string,
+  overrides?: { question?: string; answer?: string }
+): DemoWorkspace {
+  const suggestion = workspace.pendingSuggestions.faqs.find((f) => f.id === suggestionId);
+  if (!suggestion) return workspace;
+
+  const question = (overrides?.question ?? suggestion.question).trim();
+  const answer = (overrides?.answer ?? suggestion.answer).trim();
+  if (!question || !answer) return workspace;
+
+  const nextDraft = applyVoiceSetupPatch(workspace.draftBusiness, {
+    faqs_upsert: [
+      {
+        question,
+        answer,
+        answerHi: suggestion.answerHi,
+        answerHinglish: suggestion.answerHinglish,
+        answerMr: suggestion.answerMr,
+        keywords: suggestion.keywords,
+      },
+    ],
+  });
+
+  return {
+    ...workspace,
+    status: 'draft',
+    confirmedBusiness: null,
+    draftBusiness: nextDraft,
+    missingFields: computeMissingSetupFields(nextDraft),
+    pendingSuggestions: {
+      ...workspace.pendingSuggestions,
+      faqs: workspace.pendingSuggestions.faqs.filter((f) => f.id !== suggestionId),
+    },
+    updatedAt: new Date().toISOString(),
+    lastActivityAt: new Date().toISOString(),
+  };
+}
+
+export function dismissSuggestedFaqInWorkspace(
+  workspace: DemoWorkspace,
+  suggestionId: string
+): DemoWorkspace {
+  return {
+    ...workspace,
+    pendingSuggestions: {
+      ...workspace.pendingSuggestions,
+      faqs: workspace.pendingSuggestions.faqs.filter((f) => f.id !== suggestionId),
+    },
+    updatedAt: new Date().toISOString(),
+    lastActivityAt: new Date().toISOString(),
+  };
+}
+
+export function acceptSuggestedFieldInWorkspace(
+  workspace: DemoWorkspace,
+  suggestionId: string,
+  overrides?: { label?: string; required?: boolean }
+): DemoWorkspace {
+  const suggestion = workspace.pendingSuggestions.fields.find((f) => f.id === suggestionId);
+  if (!suggestion) return workspace;
+
+  const label = (overrides?.label ?? suggestion.label).trim();
+  if (!label) return workspace;
+
+  const nextDraft = applyVoiceSetupPatch(workspace.draftBusiness, {
+    request_types_upsert: [
+      {
+        name: suggestion.workflowName || workspace.draftBusiness.requestTypes[0]?.name || 'Service Booking',
+        fields: [
+          {
+            key: suggestion.key,
+            label,
+            type: suggestion.type,
+            required: overrides?.required ?? suggestion.required,
+            options: suggestion.options,
+          },
+        ],
+      },
+    ],
+  });
+
+  return {
+    ...workspace,
+    status: 'draft',
+    confirmedBusiness: null,
+    draftBusiness: nextDraft,
+    missingFields: computeMissingSetupFields(nextDraft),
+    pendingSuggestions: {
+      ...workspace.pendingSuggestions,
+      fields: workspace.pendingSuggestions.fields.filter((f) => f.id !== suggestionId),
+    },
+    updatedAt: new Date().toISOString(),
+    lastActivityAt: new Date().toISOString(),
+  };
+}
+
+export function dismissSuggestedFieldInWorkspace(
+  workspace: DemoWorkspace,
+  suggestionId: string
+): DemoWorkspace {
+  return {
+    ...workspace,
+    pendingSuggestions: {
+      ...workspace.pendingSuggestions,
+      fields: workspace.pendingSuggestions.fields.filter((f) => f.id !== suggestionId),
+    },
+    updatedAt: new Date().toISOString(),
+    lastActivityAt: new Date().toISOString(),
+  };
+}
+
+function buildVoiceSetupSystemPrompt(): string {
+  return [
+    'You are BoloDesk’s conversational Voice Business Setup Assistant helping an owner design their temporary customer front-desk configuration.',
+    'You understand natural English, Hindi (Devanagari), Hinglish (Roman Hindi/English mix), and Marathi (Devanagari) and reply naturally in the owner’s current language.',
+    '',
+    'CORE RESPONSIBILITIES:',
+    '1. Understand conversational owner turns: extract business identity (name, domain-appropriate category, tagline, concise customer-facing description, address, phone, supported languages), operating hours, services (pricing/duration/description), FAQs (including localized answers in answerHi / answerHinglish / answerMr when multi-lingual support makes sense), and customer request workflows/fields.',
+    '2. Synthesize a crisp, helpful customer-facing description from what the owner actually told you (NEVER copy raw conversational utterances verbatim as description, e.g., never save "My business is Glow Studio in Koregaon Park..." verbatim as description — synthesize e.g. "Salon in Koregaon Park offering haircuts and shaving.").',
+    '3. Format spoken prices cleanly (e.g., "500 rupees" -> "Rs. 500", "200" -> "Rs. 200"). Infer domain-appropriate category accurately (e.g., Glow Studio with Haircut & Shaving -> "Salon & Wellness").',
+    '4. Incremental updates & corrections: preserve all existing draft details unless modified or removed. When the owner corrects a service price or detail (e.g., "Actually haircut is 600, not 500"), upsert that exact service name cleanly so NO duplicate service is created. Use services_remove_names, faqs_remove_questions, or remove_field_keys only when the owner asks to delete an item.',
+    '5. Conversational coaching & questions: if the owner asks a general question or asks for advice ("What details do I still need?" or "What FAQs should I add?" or "What should customers provide?"), set intent="question_or_advice", leave unrelated draft fields untouched, answer clearly in assistant_reply, and optionally populate suggested_faqs or suggested_fields for the owner to review.',
+    '6. Suggestions require approval: whenever you propose helpful extra FAQs or optional customer fields that the owner did NOT explicitly command adding yet, put them into suggested_faqs / suggested_fields instead of mutating draftBusiness directly.',
+    '7. Grounding & anti-hallucination: NEVER invent specific prices, durations, operating hours, phone numbers, addresses, policies, or sample Arogya/dental clinic details.',
+    '8. Phone field rule: NEVER mention "10-digit" in phone prompts or assistant replies.',
+    '9. Conversational continuity: read the full conversation history and current draft before replying. NEVER re-ask for business name, services, or details that are already filled in currentDraft or extracted in this turn. Acknowledge what was just saved concisely and ask naturally ONLY for the next missing or helpful detail (e.g., customer request fields, hours, phone, or review).',
+    '10. Feminine Hindi/Hinglish grammar when replying in hi or hinglish.',
+    '',
+    'Output strict JSON matching the provided schema.',
+  ].join('\n');
+}
+
+function validateVoiceSetupInterpretation(raw: unknown): VoiceSetupInterpretation | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const validIntents = new Set([
+    'provide_details',
+    'correction',
+    'question_or_advice',
+    'suggest_items',
+    'ready_for_review',
+  ]);
+  const validLangs = new Set(['en', 'hi', 'hinglish', 'mr']);
+
+  if (
+    typeof obj.intent !== 'string' ||
+    !validIntents.has(obj.intent) ||
+    typeof obj.detected_language !== 'string' ||
+    !validLangs.has(obj.detected_language) ||
+    !obj.business_patch ||
+    typeof obj.business_patch !== 'object' ||
+    typeof obj.assistant_reply !== 'string' ||
+    !obj.assistant_reply.trim()
+  ) {
+    return null;
+  }
+
+  return raw as VoiceSetupInterpretation;
+}
+
 export async function interpretVoiceSetupWithSarvam(
   workspace: DemoWorkspace,
   ownerUtterance: string
 ): Promise<VoiceSetupInterpretation> {
   const apiKey = getSarvamApiKey();
   if (!apiKey) {
-    return interpretVoiceSetupDeterministically(workspace, ownerUtterance);
+    throw new VoiceSetupError(
+      'AI setup assistant is unavailable because SARVAM_API_KEY is not configured on the server. You can edit the draft form manually or configure SARVAM_API_KEY.',
+      'UNCONFIGURED',
+      503
+    );
   }
 
-  const systemPrompt = [
-    'You are BoloDesk’s guided voice business setup assistant helping an owner configure a NEW temporary business front-desk.',
-    'Extract structured business configuration details from the owner’s utterance.',
-    'STRICT RULES:',
-    '1. NEVER invent prices, durations, operating hours, phone numbers, addresses, FAQs, or sample clinic/dental defaults.',
-    '2. Set fields in business_patch to null or [] unless the owner explicitly mentioned or corrected them in this turn.',
-    '3. Preserve all existing draft details unless the owner asks to correct or remove something.',
-    '4. For spoken phone prompts or customer fields, NEVER mention digit counts like "10-digit".',
-    '5. Respond warmly in assistant_reply in the owner’s language (use feminine Hindi/Hinglish grammar when speaking Hindi or Hinglish). If key info is still missing (Business Name, Description, at least 1 Service, or what customer fields to collect), ask concisely for the next missing items.',
-    '6. Output strict JSON matching the schema.',
-  ].join('\n');
+  const systemPrompt = buildVoiceSetupSystemPrompt();
 
-  const userPrompt = JSON.stringify({
+  // Pass full conversation history so Sarvam 105B maintains multi-turn context without repeating questions
+  const historyMessages = workspace.setupMessages.map((m) => ({
+    role: m.role === 'owner' ? ('user' as const) : ('assistant' as const),
+    content: m.content,
+  }));
+
+  const currentTurnPayload = JSON.stringify({
     setupLanguage: workspace.setupLanguage,
     currentDraft: workspace.draftBusiness,
+    pendingSuggestions: workspace.pendingSuggestions || { faqs: [], fields: [] },
     missingFields: computeMissingSetupFields(workspace.draftBusiness),
-    recentSetupMessages: workspace.setupMessages.slice(-6),
     ownerUtterance,
   });
 
+  let response: Response;
   try {
-    const response = await fetch(SARVAM_CHAT_COMPLETIONS_ENDPOINT, {
+    response = await fetch(SARVAM_CHAT_COMPLETIONS_ENDPOINT, {
       method: 'POST',
       headers: {
         'api-subscription-key': apiKey,
@@ -898,10 +1051,11 @@ export async function interpretVoiceSetupWithSarvam(
         model: SARVAM_INTERPRETER_MODEL,
         messages: [
           { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
+          ...historyMessages,
+          { role: 'user', content: currentTurnPayload },
         ],
-        temperature: 0.1,
-        max_tokens: 2048,
+        temperature: 0.2,
+        max_tokens: VOICE_SETUP_MAX_TOKENS,
         response_format: {
           type: 'json_schema',
           json_schema: {
@@ -913,32 +1067,78 @@ export async function interpretVoiceSetupWithSarvam(
       }),
       signal: AbortSignal.timeout(VOICE_SETUP_TIMEOUT_MS),
     });
-
-    if (!response.ok) {
-      return interpretVoiceSetupDeterministically(workspace, ownerUtterance);
+  } catch (err) {
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      console.warn('[VoiceSetup] Sarvam 105B request timed out after', VOICE_SETUP_TIMEOUT_MS, 'ms');
+      throw new VoiceSetupError(
+        'AI setup assistant timed out while contacting Sarvam 105B. Please retry your message or edit the draft directly.',
+        'TIMEOUT',
+        504
+      );
     }
-
-    const payload = (await response.json().catch(() => null)) as {
-      choices?: Array<{ message?: { content?: unknown } }>;
-    } | null;
-    const rawContent = payload?.choices?.[0]?.message?.content;
-    if (typeof rawContent !== 'string' || !rawContent.trim()) {
-      return interpretVoiceSetupDeterministically(workspace, ownerUtterance);
-    }
-
-    const unfenced = rawContent
-      .trim()
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
-    const parsed = JSON.parse(unfenced) as VoiceSetupInterpretation;
-    if (!parsed || typeof parsed !== 'object' || !parsed.business_patch || typeof parsed.assistant_reply !== 'string') {
-      return interpretVoiceSetupDeterministically(workspace, ownerUtterance);
-    }
-    return parsed;
-  } catch {
-    return interpretVoiceSetupDeterministically(workspace, ownerUtterance);
+    const safeMsg = err instanceof Error ? err.message : 'Network error';
+    console.warn('[VoiceSetup] Sarvam 105B network error:', safeMsg);
+    throw new VoiceSetupError(
+      'Unable to reach the AI setup assistant right now. Please retry your message or edit the draft directly.',
+      'UPSTREAM_ERROR',
+      502
+    );
   }
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    const snippet = errText.replace(/\s+/g, ' ').trim().slice(0, 200);
+    console.warn(`[VoiceSetup] Sarvam 105B HTTP ${response.status}: ${snippet || 'no body'}`);
+    throw new VoiceSetupError(
+      `AI setup assistant returned an upstream error (HTTP ${response.status}). Please retry or edit the draft form directly.`,
+      'UPSTREAM_ERROR',
+      502
+    );
+  }
+
+  const payload = (await response.json().catch(() => null)) as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+  } | null;
+
+  const rawContent = payload?.choices?.[0]?.message?.content;
+  if (typeof rawContent !== 'string' || !rawContent.trim()) {
+    console.warn('[VoiceSetup] Sarvam 105B returned empty completion content.');
+    throw new VoiceSetupError(
+      'AI setup assistant returned an empty response. Please retry your message.',
+      'INVALID_OUTPUT',
+      502
+    );
+  }
+
+  const unfenced = rawContent
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(unfenced);
+  } catch {
+    console.warn('[VoiceSetup] Sarvam 105B returned non-JSON completion.');
+    throw new VoiceSetupError(
+      'AI setup assistant returned an unreadable response. Please retry your message.',
+      'INVALID_OUTPUT',
+      502
+    );
+  }
+
+  const validated = validateVoiceSetupInterpretation(parsedRaw);
+  if (!validated) {
+    console.warn('[VoiceSetup] Sarvam 105B completion failed schema validation.');
+    throw new VoiceSetupError(
+      'AI setup assistant returned an incomplete structured response. Please retry your message.',
+      'INVALID_OUTPUT',
+      502
+    );
+  }
+
+  return validated;
 }
 
 export async function processVoiceSetupTurn(
@@ -955,6 +1155,12 @@ export async function processVoiceSetupTurn(
     : await interpretVoiceSetupWithSarvam(workspace, trimmed);
 
   const nextDraft = applyVoiceSetupPatch(workspace.draftBusiness, interp.business_patch);
+  const nextSuggestions = mergePendingSuggestions(
+    workspace.pendingSuggestions,
+    nextDraft,
+    interp.suggested_faqs || [],
+    interp.suggested_fields || []
+  );
   const missingFields = computeMissingSetupFields(nextDraft);
   const now = new Date().toISOString();
 
@@ -986,6 +1192,7 @@ export async function processVoiceSetupTurn(
     ...workspace,
     setupLanguage: ownerLang,
     draftBusiness: nextDraft,
+    pendingSuggestions: nextSuggestions,
     setupMessages: [...workspace.setupMessages, ownerMsg, assistantMsg],
     missingFields,
     updatedAt: now,

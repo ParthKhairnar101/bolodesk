@@ -37,8 +37,8 @@ import type {
 } from '../types';
 
 interface VoiceBusinessSetupViewProps {
-  onLaunchWebDemo: (workspace: DemoWorkspace) => Promise<void>;
-  onOpenLiveMonitor: (workspace: DemoWorkspace) => void;
+  onLaunchWebDemo: (workspace: DemoWorkspace, customerKey: string) => Promise<void>;
+  onOpenLiveMonitor: (workspace: DemoWorkspace, customerKey: string) => void;
   onCancelToDefault: () => void;
 }
 
@@ -98,6 +98,7 @@ export function VoiceBusinessSetupView({
   onCancelToDefault,
 }: VoiceBusinessSetupViewProps) {
   const [workspace, setWorkspace] = useState<DemoWorkspace | null>(null);
+  const [customerKey, setCustomerKey] = useState<string>('');
   const [draft, setDraft] = useState<BusinessConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -107,8 +108,21 @@ export function VoiceBusinessSetupView({
   const [savingDraft, setSavingDraft] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [launchingWeb, setLaunchingWeb] = useState(false);
+  const [launchingMonitor, setLaunchingMonitor] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastFailedTurn, setLastFailedTurn] = useState<{
+    text: string;
+    fromPending: boolean;
+  } | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [suggestionBusyId, setSuggestionBusyId] = useState<string | null>(null);
+  const [editingSuggestionId, setEditingSuggestionId] = useState<string | null>(null);
+  const [suggestionEditValues, setSuggestionEditValues] = useState<{
+    question?: string;
+    answer?: string;
+    label?: string;
+    required?: boolean;
+  }>({});
 
   // Voice recording & TTS state
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
@@ -162,6 +176,7 @@ export function VoiceBusinessSetupView({
       ]);
       if (!isMountedRef.current) return;
       setWorkspace(wsRes.workspace);
+      setCustomerKey(wsRes.customerKey);
       setDraft(wsRes.workspace.draftBusiness);
       if (voiceRes) setVoiceStatus(voiceRes);
     } catch (err) {
@@ -252,12 +267,14 @@ export function VoiceBusinessSetupView({
   };
 
   const handleSendSetupTurn = async (textToSend: string, clearPending = false) => {
-    if (!workspace || !textToSend.trim() || sending || isRecording || isTranscribing) return;
+    const trimmed = textToSend.trim();
+    if (!workspace || !trimmed || sending || isRecording || isTranscribing) return;
     setSending(true);
     setErrorMsg(null);
+    setLastFailedTurn(null);
     setStatusNotice(null);
     try {
-      const res = await api.sendDemoSetupTurn(workspace.token, textToSend.trim());
+      const res = await api.sendDemoSetupTurn(workspace.token, trimmed);
       setWorkspace(res.workspace);
       setDraft(res.workspace.draftBusiness);
       if (clearPending) {
@@ -270,6 +287,7 @@ export function VoiceBusinessSetupView({
         void speakSetupMessage(last, false);
       }
     } catch (err) {
+      setLastFailedTurn({ text: trimmed, fromPending: clearPending });
       setErrorMsg(
         err instanceof ApiError ? err.message : 'Unable to process business setup message.'
       );
@@ -426,15 +444,94 @@ export function VoiceBusinessSetupView({
     }
   };
 
+  const ensureLatestConfirmedWorkspace = async (): Promise<DemoWorkspace | null> => {
+    if (!workspace || !draft) return null;
+    const isDirty =
+      workspace.status !== 'confirmed' ||
+      !workspace.confirmedBusiness ||
+      JSON.stringify(draft) !== JSON.stringify(workspace.confirmedBusiness);
+
+    if (!isDirty) {
+      return workspace;
+    }
+    const res = await api.confirmDemoSetup(workspace.token, draft);
+    setWorkspace(res.workspace);
+    setDraft(res.workspace.draftBusiness);
+    return res.workspace;
+  };
+
   const handleLaunchWeb = async () => {
-    if (!workspace || launchingWeb) return;
+    if (!workspace || launchingWeb || launchingMonitor) return;
     setLaunchingWeb(true);
     setErrorMsg(null);
     try {
-      await onLaunchWebDemo(workspace);
+      const confirmedWs = await ensureLatestConfirmedWorkspace();
+      if (!confirmedWs) return;
+      await onLaunchWebDemo(confirmedWs, customerKey);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to start web demo.');
       setLaunchingWeb(false);
+    }
+  };
+
+  const handleLaunchLiveMonitor = async () => {
+    if (!workspace || launchingWeb || launchingMonitor) return;
+    setLaunchingMonitor(true);
+    setErrorMsg(null);
+    try {
+      const confirmedWs = await ensureLatestConfirmedWorkspace();
+      if (!confirmedWs) return;
+      const monRes = await api.openDemoLiveMonitor(confirmedWs.token);
+      onOpenLiveMonitor(monRes.workspace, customerKey);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to open live monitor.');
+      setLaunchingMonitor(false);
+    }
+  };
+
+  const handleAcceptSuggestion = async (
+    kind: 'faq' | 'field',
+    id: string,
+    overrides?: { question?: string; answer?: string; label?: string; required?: boolean }
+  ) => {
+    if (!workspace || suggestionBusyId) return;
+    setSuggestionBusyId(id);
+    setErrorMsg(null);
+    try {
+      const res = await api.acceptDemoSuggestion(workspace.token, {
+        kind,
+        id,
+        ...overrides,
+      });
+      setWorkspace(res.workspace);
+      setDraft(res.workspace.draftBusiness);
+      setEditingSuggestionId(null);
+      setStatusNotice(
+        kind === 'faq'
+          ? 'Suggested FAQ added to your draft.'
+          : 'Suggested customer field added to your workflow.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to apply suggestion.');
+    } finally {
+      setSuggestionBusyId(null);
+    }
+  };
+
+  const handleDismissSuggestion = async (kind: 'faq' | 'field', id: string) => {
+    if (!workspace || suggestionBusyId) return;
+    setSuggestionBusyId(id);
+    setErrorMsg(null);
+    try {
+      const res = await api.dismissDemoSuggestion(workspace.token, kind, id);
+      setWorkspace(res.workspace);
+      if (editingSuggestionId === id) {
+        setEditingSuggestionId(null);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to dismiss suggestion.');
+    } finally {
+      setSuggestionBusyId(null);
     }
   };
 
@@ -655,14 +752,16 @@ export function VoiceBusinessSetupView({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <button
               type="button"
-              disabled={launchingWeb}
-              onClick={() => onOpenLiveMonitor(workspace)}
+              disabled={launchingWeb || launchingMonitor}
+              onClick={handleLaunchLiveMonitor}
               className="text-left p-4 bg-white border border-[#CCFBF1] hover:border-[#0F766E] rounded-xl space-y-2 transition-colors cursor-pointer"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-2 text-sm font-semibold text-[#161B1A]">
                   <Smartphone className="w-4 h-4 text-[#0F766E]" aria-hidden="true" />
-                  Mobile Customer + Desktop Live Monitor
+                  {launchingMonitor
+                    ? 'Preparing Live Monitor…'
+                    : 'Mobile Customer + Desktop Live Monitor'}
                 </span>
                 <QrCode className="w-4 h-4 text-[#0F766E]" aria-hidden="true" />
               </div>
@@ -674,7 +773,7 @@ export function VoiceBusinessSetupView({
 
             <button
               type="button"
-              disabled={launchingWeb}
+              disabled={launchingWeb || launchingMonitor}
               onClick={handleLaunchWeb}
               className="text-left p-4 bg-white border border-[#CCFBF1] hover:border-[#0F766E] rounded-xl space-y-2 transition-colors cursor-pointer"
             >
@@ -793,9 +892,21 @@ export function VoiceBusinessSetupView({
           )}
 
           {errorMsg && (
-            <div className="px-4 py-2.5 bg-[#FEF2F2] border-t border-[#FECACA] text-xs text-[#B91C1C] flex items-center gap-2">
+            <div className="px-4 py-2.5 bg-[#FEF2F2] border-t border-[#FECACA] text-xs text-[#B91C1C] flex flex-wrap items-center gap-2">
               <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span className="flex-1">{errorMsg}</span>
+              {lastFailedTurn && (
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={() =>
+                    void handleSendSetupTurn(lastFailedTurn.text, lastFailedTurn.fromPending)
+                  }
+                  className="px-2.5 py-1 text-[11px] font-semibold text-[#B91C1C] bg-white border border-[#FECACA] hover:bg-[#FEE2E2] rounded-md cursor-pointer"
+                >
+                  Retry Last Message
+                </button>
+              )}
             </div>
           )}
 
@@ -906,6 +1017,195 @@ export function VoiceBusinessSetupView({
               {statusNotice}
             </div>
           )}
+
+          {/* Assistant Suggestions Requiring Explicit Owner Approval */}
+          {workspace.pendingSuggestions &&
+            (workspace.pendingSuggestions.faqs.length > 0 ||
+              workspace.pendingSuggestions.fields.length > 0) && (
+              <div className="p-4 bg-[#FAF8F4] border border-[#E6E1D6] rounded-xl space-y-3">
+                <div>
+                  <h3 className="text-xs font-semibold text-[#161B1A]">
+                    Assistant Suggestions (Approve to Add)
+                  </h3>
+                  <p className="text-[11px] text-[#4B5553]">
+                    Nothing is added automatically without your review. Accept, edit, or dismiss
+                    suggested FAQs and customer fields below.
+                  </p>
+                </div>
+
+                {workspace.pendingSuggestions.faqs.map((sf) => {
+                  const isEditing = editingSuggestionId === sf.id;
+                  return (
+                    <div
+                      key={sf.id}
+                      className="p-3 bg-white border border-[#E6E1D6] rounded-lg space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-[#0F766E]">Suggested FAQ</span>
+                        <div className="flex items-center gap-1.5">
+                          {!isEditing && (
+                            <button
+                              type="button"
+                              disabled={suggestionBusyId === sf.id}
+                              onClick={() => {
+                                setEditingSuggestionId(sf.id);
+                                setSuggestionEditValues({ question: sf.question, answer: sf.answer });
+                              }}
+                              className="px-2 py-1 text-[11px] font-medium text-[#4B5553] border border-[#E6E1D6] rounded cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={suggestionBusyId === sf.id}
+                            onClick={() =>
+                              handleAcceptSuggestion(
+                                'faq',
+                                sf.id,
+                                isEditing
+                                  ? {
+                                      question: suggestionEditValues.question,
+                                      answer: suggestionEditValues.answer,
+                                    }
+                                  : undefined
+                              )
+                            }
+                            className="px-2.5 py-1 text-[11px] font-medium text-white bg-[#0F766E] rounded cursor-pointer"
+                          >
+                            {isEditing ? 'Save & Add' : 'Accept'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={suggestionBusyId === sf.id}
+                            onClick={() => handleDismissSuggestion('faq', sf.id)}
+                            className="px-2 py-1 text-[11px] font-medium text-[#727B78] hover:text-[#B91C1C] cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                      {isEditing ? (
+                        <div className="space-y-1.5">
+                          <input
+                            type="text"
+                            value={suggestionEditValues.question ?? sf.question}
+                            onChange={(e) =>
+                              setSuggestionEditValues((v) => ({ ...v, question: e.target.value }))
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs bg-[#FAF8F4] border border-[#E6E1D6] rounded"
+                          />
+                          <textarea
+                            rows={2}
+                            value={suggestionEditValues.answer ?? sf.answer}
+                            onChange={(e) =>
+                              setSuggestionEditValues((v) => ({ ...v, answer: e.target.value }))
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs bg-[#FAF8F4] border border-[#E6E1D6] rounded"
+                          />
+                        </div>
+                      ) : (
+                        <>
+                          <p className="font-medium text-[#161B1A]">{sf.question}</p>
+                          <p className="text-[#4B5553]">{sf.answer}</p>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {workspace.pendingSuggestions.fields.map((sField) => {
+                  const isEditing = editingSuggestionId === sField.id;
+                  return (
+                    <div
+                      key={sField.id}
+                      className="p-3 bg-white border border-[#E6E1D6] rounded-lg space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-[#0F766E]">
+                          Suggested Field · {sField.workflowName}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {!isEditing && (
+                            <button
+                              type="button"
+                              disabled={suggestionBusyId === sField.id}
+                              onClick={() => {
+                                setEditingSuggestionId(sField.id);
+                                setSuggestionEditValues({
+                                  label: sField.label,
+                                  required: sField.required,
+                                });
+                              }}
+                              className="px-2 py-1 text-[11px] font-medium text-[#4B5553] border border-[#E6E1D6] rounded cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={suggestionBusyId === sField.id}
+                            onClick={() =>
+                              handleAcceptSuggestion(
+                                'field',
+                                sField.id,
+                                isEditing
+                                  ? {
+                                      label: suggestionEditValues.label,
+                                      required: suggestionEditValues.required,
+                                    }
+                                  : undefined
+                              )
+                            }
+                            className="px-2.5 py-1 text-[11px] font-medium text-white bg-[#0F766E] rounded cursor-pointer"
+                          >
+                            {isEditing ? 'Save & Add' : 'Accept'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={suggestionBusyId === sField.id}
+                            onClick={() => handleDismissSuggestion('field', sField.id)}
+                            className="px-2 py-1 text-[11px] font-medium text-[#727B78] hover:text-[#B91C1C] cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                      {isEditing ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={suggestionEditValues.label ?? sField.label}
+                            onChange={(e) =>
+                              setSuggestionEditValues((v) => ({ ...v, label: e.target.value }))
+                            }
+                            className="flex-1 px-2.5 py-1.5 text-xs bg-[#FAF8F4] border border-[#E6E1D6] rounded"
+                          />
+                          <label className="flex items-center gap-1.5 text-xs text-[#4B5553]">
+                            <input
+                              type="checkbox"
+                              checked={suggestionEditValues.required ?? sField.required}
+                              onChange={(e) =>
+                                setSuggestionEditValues((v) => ({
+                                  ...v,
+                                  required: e.target.checked,
+                                }))
+                              }
+                            />
+                            Required
+                          </label>
+                        </div>
+                      ) : (
+                        <p className="text-[#161B1A]">
+                          <span className="font-medium">{sField.label}</span> ({sField.type},{' '}
+                          {sField.required ? 'Required' : 'Optional'})
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
           {/* Core Profile */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

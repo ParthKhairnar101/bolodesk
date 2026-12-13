@@ -25,6 +25,7 @@ import { buildQrSvgPath } from '../utils/qrSvg';
 
 interface DemoLiveMonitorViewProps {
   token: string;
+  customerKey?: string | null;
   initialWorkspace: DemoWorkspace;
   initialSession: ConversationSession | null;
   initialRequests: ServiceRequestRecord[];
@@ -47,8 +48,15 @@ function formatTime(iso: string): string {
   }
 }
 
+function shortenId(val: string | null | undefined): string {
+  if (!val) return 'none';
+  if (val.length <= 14) return val;
+  return `${val.slice(0, 6)}…${val.slice(-4)}`;
+}
+
 export function DemoLiveMonitorView({
   token,
+  customerKey = null,
   initialWorkspace,
   initialSession,
   initialRequests,
@@ -61,18 +69,57 @@ export function DemoLiveMonitorView({
   const [sseStatus, setSseStatus] = useState<
     'connecting' | 'connected' | 'reconnecting' | 'expired' | 'closed'
   >('connecting');
+  const [lastSeq, setLastSeq] = useState<number>(0);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [actionError, setActionError] = useState<string | null>(null);
   const [actingReqId, setActingReqId] = useState<string | null>(null);
 
-  const mobileUrl = useMemo(() => {
-    if (typeof window === 'undefined') {
-      return `/?demo=${encodeURIComponent(token)}&mode=customer`;
+  const effectiveCustomerKey = useMemo(() => {
+    if (customerKey && customerKey.trim()) return customerKey.trim();
+    if (typeof window !== 'undefined') {
+      try {
+        return window.sessionStorage.getItem(`bolodesk_demo_ck_${token}`) || '';
+      } catch {
+        return '';
+      }
     }
-    return `${window.location.origin}/?demo=${encodeURIComponent(token)}&mode=customer`;
-  }, [token]);
+    return '';
+  }, [customerKey, token]);
+
+  useEffect(() => {
+    if (customerKey && customerKey.trim() && typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.setItem(`bolodesk_demo_ck_${token}`, customerKey.trim());
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }, [customerKey, token]);
+
+  const mobileUrl = useMemo(() => {
+    const ckParam = effectiveCustomerKey
+      ? `&ck=${encodeURIComponent(effectiveCustomerKey)}`
+      : '';
+    if (typeof window === 'undefined') {
+      return `/?demo=${encodeURIComponent(token)}&mode=customer${ckParam}`;
+    }
+    return `${window.location.origin}/?demo=${encodeURIComponent(token)}&mode=customer${ckParam}`;
+  }, [effectiveCustomerKey, token]);
+
+  const hostAccessNotice = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const host = window.location.hostname;
+    if (host.startsWith('ais-dev-')) {
+      return 'You are currently on a private AI Studio preview URL (ais-dev-*). A separate phone may require Google sign-in on this host — for physical phone scanning, open BoloDesk via the Shared App URL (ais-pre-*) first.';
+    }
+    if (host === 'localhost' || host === '127.0.0.1') {
+      return 'You are running on localhost. A separate physical phone cannot reach localhost — open via your LAN IP or deployed Shared App URL before scanning.';
+    }
+    return null;
+  }, []);
 
   const qrSvg = useMemo(() => {
     try {
@@ -89,8 +136,28 @@ export function DemoLiveMonitorView({
   }, [initialWorkspace, initialSession, initialRequests]);
 
   useEffect(() => {
+    let active = true;
+    // Hydrate current workspace/session immediately on mount alongside SSE stream
+    void api
+      .getDemoWorkspace(token)
+      .then((res) => {
+        if (!active) return;
+        setWorkspace(res.workspace);
+        if (res.session) setSession(res.session);
+        setRequests(res.requests);
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof ApiError && (err.status === 410 || err.status === 404)) {
+          setSseStatus('expired');
+        } else {
+          setSyncError(err instanceof Error ? err.message : 'Initial sync failed.');
+        }
+      });
+
     const unsubscribe = api.subscribeDemoEvents(token, {
       onEvent: (ev) => {
+        if (!active) return;
         setWorkspace(ev.workspace);
         if (ev.session !== undefined) {
           setSession((prev) => {
@@ -115,11 +182,19 @@ export function DemoLiveMonitorView({
         }
       },
       onStatusChange: (status) => {
-        setSseStatus(status);
+        if (active) setSseStatus(status);
+      },
+      onDiagnostics: (diag) => {
+        if (!active) return;
+        if (diag.lastSeq > 0) setLastSeq(diag.lastSeq);
+        setSyncError(diag.error);
       },
     });
 
-    return unsubscribe;
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [token]);
 
   // Countdown tick once workspace is ended
@@ -258,6 +333,23 @@ export function DemoLiveMonitorView({
             Customer voice interaction runs on mobile. This desktop view mirrors live transcript,
             captured details, and demo requests in real time without touching your microphone.
           </p>
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[#727B78]">
+            <span>Workspace: {shortenId(token)}</span>
+            <span>·</span>
+            <span>Conv: {shortenId(session?.id)}</span>
+            <span>·</span>
+            <span>Origin: {workspace.origin || 'pending'}</span>
+            <span>·</span>
+            <span>Stream: {sseStatus}</span>
+            <span>·</span>
+            <span>Last Seq: {lastSeq}</span>
+            {syncError && (
+              <>
+                <span>·</span>
+                <span className="text-[#B91C1C]">Sync note: {syncError}</span>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
@@ -443,6 +535,11 @@ export function DemoLiveMonitorView({
                     </>
                   )}
                 </button>
+                {hostAccessNotice && (
+                  <p className="text-[11px] text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg px-2.5 py-2">
+                    {hostAccessNotice}
+                  </p>
+                )}
               </div>
             </div>
           </div>

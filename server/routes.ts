@@ -6,6 +6,7 @@ import {
   createDemoWorkspace,
   createSampleBusinessConfig,
   endDemoWorkspace,
+  generateDemoCustomerKey,
   generateDemoRequestId,
   generateDemoToken,
   generateRequestId,
@@ -29,6 +30,7 @@ import {
   saveServiceRequest,
   setActiveBusiness,
   startDemoCleanupTimer,
+  verifyDemoCustomerKey,
 } from './db.ts';
 import {
   closeDemoStream,
@@ -58,11 +60,16 @@ import {
   syncFieldStates,
 } from './workflowEngine.ts';
 import {
+  acceptSuggestedFaqInWorkspace,
+  acceptSuggestedFieldInWorkspace,
   computeMissingSetupFields,
   createInitialVoiceSetupGreeting,
   createVoiceSetupLanguageSwitchGreeting,
+  dismissSuggestedFaqInWorkspace,
+  dismissSuggestedFieldInWorkspace,
   processVoiceSetupTurn,
   validateDemoWorkspaceForLaunch,
+  VoiceSetupError,
   type VoiceSetupInterpretation,
 } from './voiceSetupEngine.ts';
 import {
@@ -136,6 +143,34 @@ function isObserverCaller(req: express.Request): boolean {
   const headerRole = req.headers['x-bolodesk-role'];
   const bodyRole = req.body?.role;
   return headerRole === 'observer' || bodyRole === 'observer';
+}
+
+function requireDemoCustomerCapability(
+  workspace: DemoWorkspace,
+  req: express.Request,
+  res: express.Response
+): boolean {
+  if (isObserverCaller(req)) {
+    res.status(403).json({
+      error: 'Desktop observer view is read-only and cannot perform customer actions.',
+    });
+    return false;
+  }
+  const headerKey =
+    typeof req.headers['x-bolodesk-customer-key'] === 'string'
+      ? req.headers['x-bolodesk-customer-key']
+      : '';
+  const bodyKey = typeof req.body?.customerKey === 'string' ? req.body.customerKey : '';
+  const queryKey = typeof req.query?.ck === 'string' ? req.query.ck : '';
+  const candidateKey = (headerKey || bodyKey || queryKey).trim();
+
+  if (!verifyDemoCustomerKey(workspace.id, candidateKey)) {
+    res.status(403).json({
+      error: 'Unauthorized customer session action. Missing or invalid customer capability token.',
+    });
+    return false;
+  }
+  return true;
 }
 
 export interface ApiRouterOptions {
@@ -791,6 +826,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     const now = new Date().toISOString();
     const id = uid('demows');
     const token = generateDemoToken();
+    const customerKey = generateDemoCustomerKey();
     const draftBusiness = createBlankDemoBusinessDraft(uid('demobiz'), setupLanguage);
     const initialGreeting: VoiceSetupMessage = {
       id: uid('vsm'),
@@ -800,25 +836,29 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       timestamp: now,
     };
 
-    const workspace = createDemoWorkspace({
-      id,
-      token,
-      status: 'draft',
-      origin: null,
-      setupLanguage,
-      draftBusiness,
-      setupMessages: [initialGreeting],
-      missingFields: computeMissingSetupFields(draftBusiness),
-      confirmedBusiness: null,
-      activeConversationId: null,
-      createdAt: now,
-      updatedAt: now,
-      endedAt: null,
-      expiresAt: null,
-      lastActivityAt: now,
-    });
+    const workspace = createDemoWorkspace(
+      {
+        id,
+        token,
+        status: 'draft',
+        origin: null,
+        setupLanguage,
+        draftBusiness,
+        setupMessages: [initialGreeting],
+        missingFields: computeMissingSetupFields(draftBusiness),
+        pendingSuggestions: { faqs: [], fields: [] },
+        confirmedBusiness: null,
+        activeConversationId: null,
+        createdAt: now,
+        updatedAt: now,
+        endedAt: null,
+        expiresAt: null,
+        lastActivityAt: now,
+      },
+      customerKey
+    );
 
-    res.status(201).json({ workspace });
+    res.status(201).json({ workspace, customerKey });
   });
 
   router.get('/demo/workspaces/:token', (req, res) => {
@@ -910,8 +950,76 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
 
       res.json({ workspace: saved });
     } catch (err) {
+      if (err instanceof VoiceSetupError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          code: err.code,
+          aiUnavailable: true,
+        });
+        return;
+      }
       next(err);
     }
+  });
+
+  router.post('/demo/workspaces/:token/setup/suggestions/accept', (req, res) => {
+    const workspace = requireActiveDemoWorkspace(req.params.token, res);
+    if (!workspace) return;
+
+    if (workspace.status === 'active') {
+      res.status(409).json({
+        error: 'Suggestions cannot be modified after customer demo starts.',
+      });
+      return;
+    }
+
+    const kind = req.body?.kind;
+    const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    if ((kind !== 'faq' && kind !== 'field') || !id) {
+      res.status(400).json({ error: 'Valid suggestion kind ("faq" or "field") and id are required.' });
+      return;
+    }
+
+    const updatedWs =
+      kind === 'faq'
+        ? acceptSuggestedFaqInWorkspace(workspace, id, {
+            question: typeof req.body?.question === 'string' ? req.body.question : undefined,
+            answer: typeof req.body?.answer === 'string' ? req.body.answer : undefined,
+          })
+        : acceptSuggestedFieldInWorkspace(workspace, id, {
+            label: typeof req.body?.label === 'string' ? req.body.label : undefined,
+            required: typeof req.body?.required === 'boolean' ? req.body.required : undefined,
+          });
+
+    const saved = saveDemoWorkspace(updatedWs);
+    res.json({ workspace: saved });
+  });
+
+  router.post('/demo/workspaces/:token/setup/suggestions/dismiss', (req, res) => {
+    const workspace = requireActiveDemoWorkspace(req.params.token, res);
+    if (!workspace) return;
+
+    if (workspace.status === 'active') {
+      res.status(409).json({
+        error: 'Suggestions cannot be modified after customer demo starts.',
+      });
+      return;
+    }
+
+    const kind = req.body?.kind;
+    const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    if ((kind !== 'faq' && kind !== 'field') || !id) {
+      res.status(400).json({ error: 'Valid suggestion kind ("faq" or "field") and id are required.' });
+      return;
+    }
+
+    const updatedWs =
+      kind === 'faq'
+        ? dismissSuggestedFaqInWorkspace(workspace, id)
+        : dismissSuggestedFieldInWorkspace(workspace, id);
+
+    const saved = saveDemoWorkspace(updatedWs);
+    res.json({ workspace: saved });
   });
 
   router.put('/demo/workspaces/:token/draft', (req, res) => {
@@ -998,14 +1106,45 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     res.json({ workspace: saved });
   });
 
+  router.post('/demo/workspaces/:token/monitor', (req, res) => {
+    const workspace = requireActiveDemoWorkspace(req.params.token, res);
+    if (!workspace) return;
+
+    if (workspace.status === 'draft' || !workspace.confirmedBusiness) {
+      res.status(409).json({
+        error: 'Please review and confirm your business setup before opening the Live Monitor.',
+      });
+      return;
+    }
+
+    if (workspace.origin === 'web') {
+      res.status(409).json({
+        error: 'This demo workspace is already active in desktop web-only mode.',
+      });
+      return;
+    }
+
+    const updated =
+      workspace.origin === 'mobile'
+        ? workspace
+        : saveDemoWorkspace({
+            ...workspace,
+            origin: 'mobile',
+          });
+
+    const session = updated.activeConversationId
+      ? getDemoConversationById(updated.id, updated.activeConversationId)
+      : getLatestDemoConversation(updated.id);
+    const requests = listDemoServiceRequests(updated.id);
+
+    res.json({ workspace: updated, session, requests });
+  });
+
   router.post('/demo/workspaces/:token/customer/session', (req, res) => {
     const workspace = requireActiveDemoWorkspace(req.params.token, res);
     if (!workspace) return;
 
-    if (isObserverCaller(req)) {
-      res.status(403).json({
-        error: 'Observer view is read-only and cannot start a customer session.',
-      });
+    if (!requireDemoCustomerCapability(workspace, req, res)) {
       return;
     }
 
@@ -1144,10 +1283,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
       const workspace = requireActiveDemoWorkspace(req.params.token, res);
       if (!workspace) return;
 
-      if (isObserverCaller(req)) {
-        res.status(403).json({
-          error: 'Desktop live monitor is read-only during a mobile customer session.',
-        });
+      if (!requireDemoCustomerCapability(workspace, req, res)) {
         return;
       }
 
@@ -1251,10 +1387,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     const workspace = requireActiveDemoWorkspace(req.params.token, res);
     if (!workspace) return;
 
-    if (isObserverCaller(req)) {
-      res.status(403).json({
-        error: 'Desktop live monitor is read-only during a mobile customer session.',
-      });
+    if (!requireDemoCustomerCapability(workspace, req, res)) {
       return;
     }
 
@@ -1324,10 +1457,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     const workspace = requireActiveDemoWorkspace(req.params.token, res);
     if (!workspace) return;
 
-    if (isObserverCaller(req)) {
-      res.status(403).json({
-        error: 'Desktop live monitor is read-only during a mobile customer session.',
-      });
+    if (!requireDemoCustomerCapability(workspace, req, res)) {
       return;
     }
 
@@ -1456,10 +1586,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): express.Router 
     const workspace = requireActiveDemoWorkspace(req.params.token, res);
     if (!workspace) return;
 
-    if (isObserverCaller(req)) {
-      res.status(403).json({
-        error: 'Desktop live monitor is read-only during a mobile customer session.',
-      });
+    if (!requireDemoCustomerCapability(workspace, req, res)) {
       return;
     }
 

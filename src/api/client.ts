@@ -15,23 +15,31 @@ export class ApiError extends Error {
   public readonly status: number;
   public readonly expired: boolean;
   public readonly ended: boolean;
+  public readonly code?: string;
+  public readonly aiUnavailable: boolean;
 
-  constructor(message: string, status: number, extra?: { expired?: boolean; ended?: boolean }) {
+  constructor(
+    message: string,
+    status: number,
+    extra?: { expired?: boolean; ended?: boolean; code?: string; aiUnavailable?: boolean }
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.expired = Boolean(extra?.expired);
     this.ended = Boolean(extra?.ended);
+    this.code = extra?.code;
+    this.aiUnavailable = Boolean(extra?.aiUnavailable);
   }
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    ...init,
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers || {}),
     },
-    ...init,
   });
 
   const data = await res.json().catch(() => ({}));
@@ -41,6 +49,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new ApiError(message, res.status, {
       expired: Boolean(data?.expired),
       ended: Boolean(data?.ended),
+      code: typeof data?.code === 'string' ? data.code : undefined,
+      aiUnavailable: Boolean(data?.aiUnavailable),
     });
   }
   return data as T;
@@ -197,7 +207,9 @@ export const api = {
   },
 
   // Temporary Demo Workspace & Guided Voice Business Setup API
-  createDemoWorkspace(language?: SupportedLanguage): Promise<{ workspace: DemoWorkspace }> {
+  createDemoWorkspace(
+    language?: SupportedLanguage
+  ): Promise<{ workspace: DemoWorkspace; customerKey: string }> {
     return requestJson('/api/demo/workspaces', {
       method: 'POST',
       body: JSON.stringify(language ? { language } : {}),
@@ -229,6 +241,40 @@ export const api = {
     });
   },
 
+  acceptDemoSuggestion(
+    token: string,
+    payload: {
+      kind: 'faq' | 'field';
+      id: string;
+      question?: string;
+      answer?: string;
+      label?: string;
+      required?: boolean;
+    }
+  ): Promise<{ workspace: DemoWorkspace }> {
+    return requestJson(
+      `/api/demo/workspaces/${encodeURIComponent(token)}/setup/suggestions/accept`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  dismissDemoSuggestion(
+    token: string,
+    kind: 'faq' | 'field',
+    id: string
+  ): Promise<{ workspace: DemoWorkspace }> {
+    return requestJson(
+      `/api/demo/workspaces/${encodeURIComponent(token)}/setup/suggestions/dismiss`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ kind, id }),
+      }
+    );
+  },
+
   saveDemoDraft(
     token: string,
     draftBusiness: BusinessConfig
@@ -249,10 +295,21 @@ export const api = {
     });
   },
 
+  openDemoLiveMonitor(token: string): Promise<{
+    workspace: DemoWorkspace;
+    session: ConversationSession | null;
+    requests: ServiceRequestRecord[];
+  }> {
+    return requestJson(`/api/demo/workspaces/${encodeURIComponent(token)}/monitor`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
   createDemoCustomerSession(
     token: string,
     origin: DemoSessionOrigin,
-    options?: { language?: SupportedLanguage; forceNew?: boolean }
+    options?: { language?: SupportedLanguage; forceNew?: boolean; customerKey?: string | null }
   ): Promise<{
     workspace: DemoWorkspace;
     business: BusinessConfig;
@@ -261,6 +318,9 @@ export const api = {
   }> {
     return requestJson(`/api/demo/workspaces/${encodeURIComponent(token)}/customer/session`, {
       method: 'POST',
+      headers: options?.customerKey
+        ? { 'x-bolodesk-customer-key': options.customerKey }
+        : undefined,
       body: JSON.stringify({
         origin,
         language: options?.language,
@@ -272,7 +332,12 @@ export const api = {
   sendDemoCustomerMessage(
     token: string,
     message: string,
-    options?: { conversationId?: string; requestTypeId?: string; action?: 'confirm' | 'cancel' }
+    options?: {
+      conversationId?: string;
+      requestTypeId?: string;
+      action?: 'confirm' | 'cancel';
+      customerKey?: string | null;
+    }
   ): Promise<{
     session: ConversationSession;
     request: ServiceRequestRecord | null;
@@ -280,6 +345,9 @@ export const api = {
   }> {
     return requestJson(`/api/demo/workspaces/${encodeURIComponent(token)}/customer/message`, {
       method: 'POST',
+      headers: options?.customerKey
+        ? { 'x-bolodesk-customer-key': options.customerKey }
+        : undefined,
       body: JSON.stringify({
         message,
         conversationId: options?.conversationId,
@@ -292,10 +360,12 @@ export const api = {
   switchDemoCustomerLanguage(
     token: string,
     language: SupportedLanguage,
-    conversationId?: string
+    conversationId?: string,
+    customerKey?: string | null
   ): Promise<{ session: ConversationSession; workspace: DemoWorkspace }> {
     return requestJson(`/api/demo/workspaces/${encodeURIComponent(token)}/customer/language`, {
       method: 'POST',
+      headers: customerKey ? { 'x-bolodesk-customer-key': customerKey } : undefined,
       body: JSON.stringify({ language, conversationId }),
     });
   },
@@ -303,10 +373,12 @@ export const api = {
   updateDemoCollectedFields(
     token: string,
     fields: Record<string, string>,
-    conversationId?: string
+    conversationId?: string,
+    customerKey?: string | null
   ): Promise<{ session: ConversationSession; workspace: DemoWorkspace }> {
     return requestJson(`/api/demo/workspaces/${encodeURIComponent(token)}/customer/fields`, {
       method: 'POST',
+      headers: customerKey ? { 'x-bolodesk-customer-key': customerKey } : undefined,
       body: JSON.stringify({ fields, conversationId }),
     });
   },
@@ -315,7 +387,8 @@ export const api = {
     token: string,
     reason?: string,
     note?: string,
-    conversationId?: string
+    conversationId?: string,
+    customerKey?: string | null
   ): Promise<{
     session: ConversationSession;
     request: ServiceRequestRecord | null;
@@ -323,6 +396,7 @@ export const api = {
   }> {
     return requestJson(`/api/demo/workspaces/${encodeURIComponent(token)}/customer/escalate`, {
       method: 'POST',
+      headers: customerKey ? { 'x-bolodesk-customer-key': customerKey } : undefined,
       body: JSON.stringify({ reason, note, conversationId }),
     });
   },
@@ -352,12 +426,58 @@ export const api = {
     token: string,
     handlers: {
       onEvent: (event: DemoSSEEvent) => void;
-      onStatusChange?: (status: 'connecting' | 'connected' | 'reconnecting' | 'expired' | 'closed') => void;
+      onStatusChange?: (
+        status: 'connecting' | 'connected' | 'reconnecting' | 'expired' | 'closed'
+      ) => void;
+      onDiagnostics?: (diag: { lastSeq: number; error: string | null }) => void;
     }
   ): () => void {
     let closed = false;
     let lastSeq = 0;
+    let openedOnce = false;
+    let fallbackTimer: number | null = null;
+
+    const clearFallbackTimer = () => {
+      if (fallbackTimer !== null) {
+        window.clearInterval(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+
+    const syncFromSnapshotRest = async () => {
+      if (closed) return;
+      try {
+        const res = await this.getDemoWorkspace(token);
+        if (closed) return;
+        handlers.onDiagnostics?.({ lastSeq, error: null });
+        handlers.onEvent({
+          seq: lastSeq,
+          type: 'snapshot',
+          token,
+          timestamp: new Date().toISOString(),
+          workspace: res.workspace,
+          session: res.session,
+          requests: res.requests,
+        });
+      } catch (err) {
+        if (closed) return;
+        if (err instanceof ApiError && (err.status === 410 || err.status === 404)) {
+          closed = true;
+          clearFallbackTimer();
+          source.close();
+          handlers.onDiagnostics?.({ lastSeq, error: err.message });
+          handlers.onStatusChange?.('expired');
+          return;
+        }
+        handlers.onDiagnostics?.({
+          lastSeq,
+          error: err instanceof Error ? err.message : 'Unable to sync demo state.',
+        });
+      }
+    };
+
     handlers.onStatusChange?.('connecting');
+    handlers.onDiagnostics?.({ lastSeq: 0, error: null });
 
     const source = new EventSource(
       `/api/demo/workspaces/${encodeURIComponent(token)}/events`
@@ -367,13 +487,19 @@ export const api = {
       if (closed) return;
       try {
         const parsed = JSON.parse(raw.data) as DemoSSEEvent;
-        if (typeof parsed.seq === 'number' && parsed.seq <= lastSeq) {
+        if (
+          parsed.type !== 'snapshot' &&
+          typeof parsed.seq === 'number' &&
+          parsed.seq <= lastSeq
+        ) {
           return;
         }
-        if (typeof parsed.seq === 'number') {
+        if (typeof parsed.seq === 'number' && parsed.seq > 0) {
           lastSeq = parsed.seq;
         }
+        clearFallbackTimer();
         handlers.onStatusChange?.('connected');
+        handlers.onDiagnostics?.({ lastSeq, error: null });
         handlers.onEvent(parsed);
       } catch {
         // Ignore malformed SSE payload
@@ -393,26 +519,30 @@ export const api = {
     }
 
     source.onopen = () => {
-      if (!closed) {
-        handlers.onStatusChange?.('connected');
+      if (closed) return;
+      clearFallbackTimer();
+      handlers.onStatusChange?.('connected');
+      handlers.onDiagnostics?.({ lastSeq, error: null });
+      if (openedOnce) {
+        void syncFromSnapshotRest();
       }
+      openedOnce = true;
     };
 
     source.onerror = () => {
       if (closed) return;
       handlers.onStatusChange?.('reconnecting');
-      void this.getDemoWorkspace(token).catch((err) => {
-        if (closed) return;
-        if (err instanceof ApiError && (err.status === 410 || err.status === 404)) {
-          closed = true;
-          source.close();
-          handlers.onStatusChange?.('expired');
-        }
-      });
+      void syncFromSnapshotRest();
+      if (fallbackTimer === null && typeof window !== 'undefined') {
+        fallbackTimer = window.setInterval(() => {
+          void syncFromSnapshotRest();
+        }, 3000);
+      }
     };
 
     return () => {
       closed = true;
+      clearFallbackTimer();
       source.close();
       handlers.onStatusChange?.('closed');
     };

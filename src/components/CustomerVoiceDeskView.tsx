@@ -58,6 +58,8 @@ interface CustomerVoiceDeskViewProps {
   session: ConversationSession | null;
   isCustomerMode?: boolean;
   demoToken?: string | null;
+  demoCustomerKey?: string | null;
+  demoOrigin?: 'web' | 'mobile' | null;
   onEndDemo?: () => Promise<void> | void;
   onDemoExpired?: (message: string) => void;
   onSessionChange: (session: ConversationSession) => void;
@@ -91,11 +93,19 @@ function formatTimer(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function shortenDiagId(val: string | null | undefined): string {
+  if (!val) return 'none';
+  if (val.length <= 14) return val;
+  return `${val.slice(0, 6)}…${val.slice(-4)}`;
+}
+
 export function CustomerVoiceDeskView({
   business,
   session,
   isCustomerMode = false,
   demoToken = null,
+  demoCustomerKey = null,
+  demoOrigin = null,
   onEndDemo,
   onDemoExpired,
   onSessionChange,
@@ -106,6 +116,8 @@ export function CustomerVoiceDeskView({
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [demoSyncState, setDemoSyncState] = useState<'synced' | 'syncing' | 'error'>('synced');
+  const [demoSyncError, setDemoSyncError] = useState<string | null>(null);
   const [editingFields, setEditingFields] = useState(false);
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
   const [mobileDetailsExpanded, setMobileDetailsExpanded] = useState(false);
@@ -165,6 +177,7 @@ export function CustomerVoiceDeskView({
   const onSessionChangeRef = useRef(onSessionChange);
   const onRequestCreatedRef = useRef(onRequestCreated);
   const demoTokenRef = useRef<string | null>(demoToken);
+  const demoCustomerKeyRef = useRef<string | null>(demoCustomerKey);
   const onDemoExpiredRef = useRef(onDemoExpired);
   const liveControllerRef = useRef<LiveConversationController | null>(null);
 
@@ -179,6 +192,10 @@ export function CustomerVoiceDeskView({
   useEffect(() => {
     demoTokenRef.current = demoToken;
   }, [demoToken]);
+
+  useEffect(() => {
+    demoCustomerKeyRef.current = demoCustomerKey;
+  }, [demoCustomerKey]);
 
   useEffect(() => {
     onDemoExpiredRef.current = onDemoExpired;
@@ -480,12 +497,23 @@ export function CustomerVoiceDeskView({
       sendMessage: async (conversationId, transcript) => {
         try {
           if (demoTokenRef.current) {
-            return await api.sendDemoCustomerMessage(demoTokenRef.current, transcript, {
+            if (isMountedRef.current) {
+              setDemoSyncState('syncing');
+              setDemoSyncError(null);
+            }
+            const res = await api.sendDemoCustomerMessage(demoTokenRef.current, transcript, {
               conversationId,
+              customerKey: demoCustomerKeyRef.current,
             });
+            if (isMountedRef.current) setDemoSyncState('synced');
+            return res;
           }
           return await api.sendMessage(conversationId, transcript);
         } catch (err) {
+          if (demoTokenRef.current && isMountedRef.current) {
+            setDemoSyncState('error');
+            setDemoSyncError(err instanceof Error ? err.message : 'Sync failed');
+          }
           if (err instanceof ApiError && err.status === 410 && onDemoExpiredRef.current) {
             onDemoExpiredRef.current(err.message);
           }
@@ -495,14 +523,25 @@ export function CustomerVoiceDeskView({
       switchLanguage: async (conversationId, language) => {
         try {
           if (demoTokenRef.current) {
-            return await api.switchDemoCustomerLanguage(
+            if (isMountedRef.current) {
+              setDemoSyncState('syncing');
+              setDemoSyncError(null);
+            }
+            const res = await api.switchDemoCustomerLanguage(
               demoTokenRef.current,
               language,
-              conversationId
+              conversationId,
+              demoCustomerKeyRef.current
             );
+            if (isMountedRef.current) setDemoSyncState('synced');
+            return res;
           }
           return await api.switchLanguage(conversationId, language);
         } catch (err) {
+          if (demoTokenRef.current && isMountedRef.current) {
+            setDemoSyncState('error');
+            setDemoSyncError(err instanceof Error ? err.message : 'Sync failed');
+          }
           if (err instanceof ApiError && err.status === 410 && onDemoExpiredRef.current) {
             onDemoExpiredRef.current(err.message);
           }
@@ -751,17 +790,23 @@ export function CustomerVoiceDeskView({
     setSending(true);
     setErrorMsg(null);
     setVoiceError(null);
+    if (demoToken) {
+      setDemoSyncState('syncing');
+      setDemoSyncError(null);
+    }
     try {
       const res = demoToken
         ? await api.sendDemoCustomerMessage(demoToken, textToSend.trim(), {
             conversationId: session.id,
             requestTypeId: options?.requestTypeId,
             action: options?.action,
+            customerKey: demoCustomerKey,
           })
         : await api.sendMessage(session.id, textToSend.trim(), {
             requestTypeId: options?.requestTypeId,
             action: options?.action,
           });
+      if (demoToken) setDemoSyncState('synced');
       onSessionChange(res.session);
       if (res.request) {
         onRequestCreated(res.request);
@@ -782,6 +827,10 @@ export function CustomerVoiceDeskView({
         }
       }
     } catch (err) {
+      if (demoToken) {
+        setDemoSyncState('error');
+        setDemoSyncError(err instanceof Error ? err.message : 'Sync error');
+      }
       if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
         onDemoExpired(err.message);
       }
@@ -1022,13 +1071,18 @@ export function CustomerVoiceDeskView({
     const targetSessionId = session.id;
     setSending(true);
     setErrorMsg(null);
+    if (demoToken) {
+      setDemoSyncState('syncing');
+      setDemoSyncError(null);
+    }
     try {
       const res = demoToken
-        ? await api.switchDemoCustomerLanguage(demoToken, lang, targetSessionId)
+        ? await api.switchDemoCustomerLanguage(demoToken, lang, targetSessionId, demoCustomerKey)
         : await api.switchLanguage(targetSessionId, lang);
       if (!isMountedRef.current || langSwitchSeqRef.current !== seq) {
         return;
       }
+      if (demoToken) setDemoSyncState('synced');
       onSessionChange(res.session);
       const latestAssistant = [...res.session.messages]
         .reverse()
@@ -1037,6 +1091,10 @@ export function CustomerVoiceDeskView({
         speakAssistantMessage(latestAssistant, false).catch(() => {});
       }
     } catch (err) {
+      if (demoToken && isMountedRef.current) {
+        setDemoSyncState('error');
+        setDemoSyncError(err instanceof Error ? err.message : 'Sync error');
+      }
       if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
         onDemoExpired(err.message);
       }
@@ -1057,18 +1115,24 @@ export function CustomerVoiceDeskView({
     }
     setSending(true);
     setErrorMsg(null);
+    if (demoToken) {
+      setDemoSyncState('syncing');
+      setDemoSyncError(null);
+    }
     try {
       const res = demoToken
         ? await api.escalateDemoConversation(
             demoToken,
             'Customer clicked Request Human Assistance',
             undefined,
-            session.id
+            session.id,
+            demoCustomerKey
           )
         : await api.escalateConversation(
             session.id,
             'Customer clicked Request Human Assistance'
           );
+      if (demoToken) setDemoSyncState('synced');
       onSessionChange(res.session);
       if (res.request) {
         onRequestCreated(res.request);
@@ -1080,6 +1144,10 @@ export function CustomerVoiceDeskView({
         speakAssistantMessage(latestAssistant, false).catch(() => {});
       }
     } catch (err) {
+      if (demoToken) {
+        setDemoSyncState('error');
+        setDemoSyncError(err instanceof Error ? err.message : 'Sync error');
+      }
       if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
         onDemoExpired(err.message);
       }
@@ -1129,13 +1197,22 @@ export function CustomerVoiceDeskView({
     if (!session || sending) return;
     setSending(true);
     setErrorMsg(null);
+    if (demoToken) {
+      setDemoSyncState('syncing');
+      setDemoSyncError(null);
+    }
     try {
       const res = demoToken
-        ? await api.updateDemoCollectedFields(demoToken, draftEdits, session.id)
+        ? await api.updateDemoCollectedFields(demoToken, draftEdits, session.id, demoCustomerKey)
         : await api.updateCollectedFields(session.id, draftEdits);
+      if (demoToken) setDemoSyncState('synced');
       onSessionChange(res.session);
       setEditingFields(false);
     } catch (err) {
+      if (demoToken) {
+        setDemoSyncState('error');
+        setDemoSyncError(err instanceof Error ? err.message : 'Sync error');
+      }
       if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
         onDemoExpired(err.message);
       }
@@ -1230,7 +1307,29 @@ export function CustomerVoiceDeskView({
               <h1 className="text-base font-semibold tracking-tight text-[#161B1A] truncate">
                 {business.name}
               </h1>
-              <p className="text-[11px] text-[#727B78] truncate">{business.category}</p>
+              <p className="text-[11px] text-[#727B78] truncate">
+                {business.category}
+                {demoToken && (
+                  <span className="ml-1.5 font-mono">
+                    · {shortenDiagId(demoToken)} ·{' '}
+                    <span
+                      className={
+                        demoSyncState === 'error'
+                          ? 'text-[#B91C1C]'
+                          : demoSyncState === 'syncing'
+                            ? 'text-[#B45309]'
+                            : 'text-[#15803D]'
+                      }
+                    >
+                      {demoSyncState === 'error'
+                        ? `Sync Error`
+                        : demoSyncState === 'syncing'
+                          ? 'Syncing…'
+                          : 'Synced'}
+                    </span>
+                  </span>
+                )}
+              </p>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
@@ -1868,6 +1967,31 @@ export function CustomerVoiceDeskView({
               </>
             )}
           </p>
+          {demoToken && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-[#727B78]">
+              <span>Demo: {shortenDiagId(demoToken)}</span>
+              <span>·</span>
+              <span>Conv: {shortenDiagId(session.id)}</span>
+              <span>·</span>
+              <span>Origin: {demoOrigin || 'web'}</span>
+              <span>·</span>
+              <span
+                className={
+                  demoSyncState === 'error'
+                    ? 'text-[#B91C1C]'
+                    : demoSyncState === 'syncing'
+                      ? 'text-[#B45309]'
+                      : 'text-[#15803D]'
+                }
+              >
+                {demoSyncState === 'error'
+                  ? `Sync error${demoSyncError ? `: ${demoSyncError}` : ''}`
+                  : demoSyncState === 'syncing'
+                    ? 'Syncing…'
+                    : 'Synced'}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Language Switcher + Escalate + Optional End Demo */}
