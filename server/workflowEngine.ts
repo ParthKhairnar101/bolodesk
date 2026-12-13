@@ -298,6 +298,87 @@ function matchesAnyPhrase(text: string, phrases: string[]): string | null {
   return null;
 }
 
+function normalizeDigitsForMatching(s: string): string {
+  return s.replace(/[\u0966-\u096F]/g, (ch) => String(ch.charCodeAt(0) - 0x0966));
+}
+
+function normalizeForGrounding(s: string): string {
+  return normalizeDigitsForMatching(s.normalize('NFKC'))
+    .toLowerCase()
+    .replace(/[,\.;:!?।'"‘’“”()\[\]{}\-–—_/\\]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenizeForGrounding(s: string): string[] {
+  const norm = normalizeForGrounding(s);
+  return norm ? norm.split(' ').filter(Boolean) : [];
+}
+
+function containsGroundedPhraseOrTokens(rawNorm: string, rawTokens: string[], evText: string): boolean {
+  const evNorm = normalizeForGrounding(evText);
+  if (!evNorm) return false;
+  const evTokens = evNorm.split(' ').filter(Boolean);
+  if (evTokens.length === 0) return false;
+
+  if (evTokens.length === 1) {
+    const tok = evTokens[0];
+    if (rawTokens.includes(tok)) return true;
+    // Allow close morphological prefix match only for longer non-trivial tokens (e.g. >= 5 chars)
+    if (tok.length >= 5 && rawTokens.some((rt) => rt.startsWith(tok) || tok.startsWith(rt))) {
+      return true;
+    }
+    return false;
+  }
+
+  // Multi-word phrase: check contiguous token boundary match or full token coverage
+  const paddedRaw = ` ${rawNorm} `;
+  if (paddedRaw.includes(` ${evNorm} `)) {
+    return true;
+  }
+  const matchedCount = evTokens.filter((t) =>
+    rawTokens.some((rt) => rt === t || (t.length >= 5 && (rt.startsWith(t) || t.startsWith(rt))))
+  ).length;
+  return matchedCount >= Math.ceil(evTokens.length * 0.75);
+}
+
+function hasExplicitCorrectionCue(text: string): boolean {
+  const norm = normalizeForGrounding(text);
+  if (!norm) return false;
+
+  // English explicit correction / replacement cues (distinguish "please correct / the correct X" from "everything is correct")
+  if (
+    /\b(?:please\s+correct|correct\s+(?:my|the|this|that|it)|to\s+correct|need\s+to\s+correct|want\s+to\s+correct|correction|the\s+correct\s+[a-z]+|not\s+correct|incorrect|change|changed|changing|update|replace|modify|edit|fix|revise|wrong|mistake|instead|actually\s+no|no\s+actually)\b/i.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+  if (/\bactually\b/i.test(norm) && !/\b(?:maybe|perhaps)\b/i.test(norm) && /\b(?:my|the|it|make|set|put|number|phone|date|time|slot|service|name|address)\b/i.test(norm)) {
+    return true;
+  }
+
+  // Hinglish correction cues
+  if (
+    /\b(?:badal|badlo|badalna|badlav|sudhar|sahi\s+kar|theek\s+kar|galat|galti|iske\s+bajay|is\s+ke\s+badle)\b/i.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+
+  // Hindi & Marathi Devanagari correction cues
+  if (
+    /(?:बदल|बदलो|बदलना|बदला|बदलें|बदलिए|बदलायच|सुधार|सुधारा|सुधारें|दुरुस्त|गलत|गलती|चूक|चुकीच|चुकीचा|चुकीची|सही\s*कर|ठीक\s*कर|ऐवजी|इसके\s*बजाय)/u.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function isAffirmative(text: string): boolean {
   const norm = normalizeText(text).replace(/[,\s.!?।'"`]+/g, ' ').trim();
   if (!norm) return false;
@@ -308,6 +389,14 @@ function isAffirmative(text: string): boolean {
     const nw = normalizeText(w);
     return norm === nw || norm.startsWith(`${nw} `) || norm.endsWith(` ${nw}`) || norm.includes(` ${nw} `);
   });
+}
+
+function isExplicitNaturalConfirmation(text: string): boolean {
+  if (!isAffirmative(text)) return false;
+  if (hasExplicitCorrectionCue(text)) return false;
+  if (isExplicitCancellation(text)) return false;
+  if (looksLikeQuestionOrInfoInquiry(text)) return false;
+  return true;
 }
 
 function isExplicitCancellation(text: string): boolean {
@@ -526,6 +615,316 @@ function hasNegatedRelativeDate(text: string): boolean {
   );
 }
 
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+const WEEKDAY_NAMES = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+] as const;
+
+const WEEKDAY_TOKEN_MAP: Record<string, number> = {
+  sun: 0, sunday: 0, ravivar: 0, raviwar: 0, 'रविवार': 0,
+  mon: 1, monday: 1, somvar: 1, somwar: 1, 'सोमवार': 1,
+  tue: 2, tues: 2, tuesday: 2, mangalvar: 2, mangalwar: 2, 'मंगलवार': 2, 'मंगळवार': 2,
+  wed: 3, wednesday: 3, budhvar: 3, budhwar: 3, 'बुधवार': 3,
+  thu: 4, thur: 4, thurs: 4, thursday: 4, guruvar: 4, guruwar: 4, 'गुरुवार': 4,
+  fri: 5, friday: 5, shukravar: 5, shukrawar: 5, 'शुक्रवार': 5,
+  sat: 6, saturday: 6, shanivar: 6, shaniwar: 6, 'शनिवार': 6,
+};
+
+export interface CalendarDateParts {
+  year: number;
+  month: number;
+  day: number;
+  weekdayIndex: number;
+  iso: string;
+}
+
+export function getIndiaCalendarDate(now: Date = new Date()): CalendarDateParts {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+  });
+  const parts = formatter.formatToParts(now);
+  const year = Number(parts.find((p) => p.type === 'year')?.value || '2026');
+  const month = Number(parts.find((p) => p.type === 'month')?.value || '1');
+  const day = Number(parts.find((p) => p.type === 'day')?.value || '1');
+  const weekdayShort = (parts.find((p) => p.type === 'weekday')?.value || 'Sun').toLowerCase();
+  const weekdayIndex = WEEKDAY_TOKEN_MAP[weekdayShort] ?? new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const iso = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  return { year, month, day, weekdayIndex, iso };
+}
+
+export function addCalendarDays(
+  base: Pick<CalendarDateParts, 'year' | 'month' | 'day'>,
+  deltaDays: number
+): CalendarDateParts {
+  const d = new Date(Date.UTC(base.year, base.month - 1, base.day + deltaDays));
+  const year = d.getUTCFullYear();
+  const month = d.getUTCMonth() + 1;
+  const day = d.getUTCDate();
+  const weekdayIndex = d.getUTCDay();
+  const iso = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  return { year, month, day, weekdayIndex, iso };
+}
+
+export function resolveRelativeDateToIso(
+  relative: 'Today' | 'Tomorrow',
+  now: Date = new Date()
+): string {
+  const today = getIndiaCalendarDate(now);
+  return relative === 'Today' ? today.iso : addCalendarDays(today, 1).iso;
+}
+
+function buildDateValidationErrorMsg(
+  errorType: 'date_past' | 'date_weekday_mismatch' | 'date_invalid',
+  lang: SupportedLanguage,
+  details?: { iso?: string; expectedWeekday?: string; givenWeekday?: string }
+): string {
+  if (errorType === 'date_weekday_mismatch' && details?.expectedWeekday) {
+    if (lang === 'hi') {
+      return `यह तारीख (${details.iso}) ${details.expectedWeekday} को आती है, ${details.givenWeekday || 'बताए गए दिन'} को नहीं। कृपया सही आने वाली तारीख या दिन स्पष्ट करें।`;
+    }
+    if (lang === 'hinglish') {
+      return `Yeh date (${details.iso}) ${details.expectedWeekday} ko aati hai, ${details.givenWeekday || 'bataye gaye din'} ko nahi. Please sahi upcoming date ya din confirm karein.`;
+    }
+    if (lang === 'mr') {
+      return `ही तारीख (${details.iso}) ${details.expectedWeekday} रोजी येते, ${details.givenWeekday || 'सांगितलेल्या दिवशी'} नाही. कृपया अचूक येणारी तारीख किंवा वार स्पष्ट करा.`;
+    }
+    return `That date (${details.iso}) falls on a ${details.expectedWeekday}, not ${details.givenWeekday || 'the stated day'}. Could you please clarify the exact upcoming date?`;
+  }
+
+  if (errorType === 'date_invalid') {
+    if (lang === 'hi') {
+      return 'यह तारीख मान्य नहीं है। कृपया कोई सही आने वाली तारीख बताएं (जैसे Tomorrow या 18 December 2026)।';
+    }
+    if (lang === 'hinglish') {
+      return 'Yeh date valid nahi hai. Please koi sahi upcoming date batayein (jaise Tomorrow ya 18 December 2026).';
+    }
+    if (lang === 'mr') {
+      return 'ही तारीख वैध नाही. कृपया योग्य येणारी तारीख सांगा (उदा. Tomorrow किंवा 18 December 2026).';
+    }
+    return 'That calendar date does not appear to be valid. Please provide a valid upcoming date (e.g., Tomorrow or 18 December 2026).';
+  }
+
+  if (lang === 'hi') {
+    return 'यह तारीख पहले ही बीत चुकी है। कृपया आज या आने वाले किसी दिन की तारीख बताएं।';
+  }
+  if (lang === 'hinglish') {
+    return 'Yeh date pehle hi guzar chuki hai. Please aaj ya aane wale kisi din ki date batayein.';
+  }
+  if (lang === 'mr') {
+    return 'ही तारीख आधीच निघून गेली आहे. कृपया आजची किंवा पुढे येणारी तारीख सांगा.';
+  }
+  return 'That date has already passed. Please choose today or an upcoming date.';
+}
+
+interface ParsedExplicitDate {
+  year: number;
+  month: number;
+  day: number;
+  yearExplicit: boolean;
+  explicitWeekdayIndex: number | null;
+  explicitWeekdayLabel: string | null;
+}
+
+function parseExplicitCalendarDate(rawText: string, todayIST: CalendarDateParts): ParsedExplicitDate | 'invalid_calendar' | null {
+  const norm = normalizeDigitsForMatching(rawText)
+    .replace(/^[,\s.!?।'"`]+|[,\s.!?।'"`]+$/gu, '')
+    .trim();
+  if (!norm) return null;
+
+  let explicitWeekdayIndex: number | null = null;
+  let explicitWeekdayLabel: string | null = null;
+  const weekdayMatch = norm.match(
+    /(?:^|[\s,])(sunday|sun|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|ravivar|raviwar|somvar|somwar|mangalvar|mangalwar|budhvar|budhwar|guruvar|guruwar|shukravar|shukrawar|shanivar|shaniwar|रविवार|सोमवार|मंगलवार|मंगळवार|बुधवार|गुरुवार|शुक्रवार|शनिवार)(?=$|[\s,])/iu
+  );
+  if (weekdayMatch) {
+    const token = weekdayMatch[1].toLowerCase();
+    if (token in WEEKDAY_TOKEN_MAP) {
+      explicitWeekdayIndex = WEEKDAY_TOKEN_MAP[token];
+      explicitWeekdayLabel = WEEKDAY_NAMES[explicitWeekdayIndex];
+    }
+  }
+
+  let year: number | null = null;
+  let month: number | null = null;
+  let day: number | null = null;
+  let yearExplicit = false;
+
+  // 1. YYYY-MM-DD or YYYY/MM/DD
+  const isoMatch = norm.match(/\b(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b/);
+  if (isoMatch) {
+    year = Number(isoMatch[1]);
+    month = Number(isoMatch[2]);
+    day = Number(isoMatch[3]);
+    yearExplicit = true;
+  }
+
+  // 2. DD/MM/YYYY or DD-MM-YYYY or DD/MM/YY or DD/MM
+  if (month === null) {
+    const slashMatch = norm.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/);
+    if (slashMatch) {
+      day = Number(slashMatch[1]);
+      month = Number(slashMatch[2]);
+      if (slashMatch[3]) {
+        const yNum = Number(slashMatch[3]);
+        year = slashMatch[3].length === 2 ? 2000 + yNum : yNum;
+        yearExplicit = true;
+      } else {
+        year = todayIST.year;
+      }
+    }
+  }
+
+  // 3. DD(st|nd|rd|th)? Month(, YYYY)?
+  if (month === null) {
+    const dayMonthMatch = norm.match(
+      /\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*,?\s*(\d{4}))?\b/i
+    );
+    if (dayMonthMatch) {
+      day = Number(dayMonthMatch[1]);
+      month = MONTH_NAME_MAP[dayMonthMatch[2].toLowerCase()] ?? null;
+      if (dayMonthMatch[3]) {
+        year = Number(dayMonthMatch[3]);
+        yearExplicit = true;
+      } else {
+        year = todayIST.year;
+      }
+    }
+  }
+
+  // 4. Month DD(st|nd|rd|th)?(, YYYY)?
+  if (month === null) {
+    const monthDayMatch = norm.match(
+      /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b/i
+    );
+    if (monthDayMatch) {
+      month = MONTH_NAME_MAP[monthDayMatch[1].toLowerCase()] ?? null;
+      day = Number(monthDayMatch[2]);
+      if (monthDayMatch[3]) {
+        year = Number(monthDayMatch[3]);
+        yearExplicit = true;
+      } else {
+        year = todayIST.year;
+      }
+    }
+  }
+
+  if (year === null || month === null || day === null) {
+    return null;
+  }
+
+  // Only roll year forward when year was omitted and today is Nov/Dec referring to Jan/Feb
+  if (!yearExplicit && todayIST.month >= 11 && month <= 2) {
+    year = todayIST.year + 1;
+  }
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || year < 1900 || year > 2100) {
+    return 'invalid_calendar';
+  }
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return 'invalid_calendar';
+  }
+
+  return {
+    year,
+    month,
+    day,
+    yearExplicit,
+    explicitWeekdayIndex,
+    explicitWeekdayLabel,
+  };
+}
+
+export function validateAndNormalizeDateValue(
+  rawText: string,
+  lang: SupportedLanguage,
+  now: Date = new Date()
+):
+  | { ok: true; value: string }
+  | { ok: false; errorType: 'empty' | 'date_past' | 'date_weekday_mismatch' | 'date_invalid'; errorMessage: string } {
+  const normalized = normalizeDateAnswer(rawText);
+  if (normalized.length < 2) {
+    return { ok: false, errorType: 'empty', errorMessage: '' };
+  }
+
+  const lower = normalizeDigitsForMatching(normalized).toLowerCase();
+  if (/\b(?:yesterday|beeta\s+kal)\b/i.test(lower) || /(?:बीता\s+हुआ\s+कल|बीता\s+कल|काल\s+चा)/u.test(normalized)) {
+    return {
+      ok: false,
+      errorType: 'date_past',
+      errorMessage: buildDateValidationErrorMsg('date_past', lang),
+    };
+  }
+
+  if (normalized === 'Tomorrow' || normalized === 'Today') {
+    return { ok: true, value: normalized };
+  }
+
+  const todayIST = getIndiaCalendarDate(now);
+  const parsed = parseExplicitCalendarDate(normalized, todayIST);
+  if (parsed === 'invalid_calendar') {
+    return {
+      ok: false,
+      errorType: 'date_invalid',
+      errorMessage: buildDateValidationErrorMsg('date_invalid', lang),
+    };
+  }
+
+  if (parsed) {
+    const iso = `${String(parsed.year).padStart(4, '0')}-${String(parsed.month).padStart(2, '0')}-${String(parsed.day).padStart(2, '0')}`;
+    if (iso < todayIST.iso) {
+      return {
+        ok: false,
+        errorType: 'date_past',
+        errorMessage: buildDateValidationErrorMsg('date_past', lang, { iso }),
+      };
+    }
+
+    const actualWeekdayIndex = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day)).getUTCDay();
+    if (parsed.explicitWeekdayIndex !== null && parsed.explicitWeekdayIndex !== actualWeekdayIndex) {
+      return {
+        ok: false,
+        errorType: 'date_weekday_mismatch',
+        errorMessage: buildDateValidationErrorMsg('date_weekday_mismatch', lang, {
+          iso,
+          expectedWeekday: WEEKDAY_NAMES[actualWeekdayIndex],
+          givenWeekday: parsed.explicitWeekdayLabel || undefined,
+        }),
+      };
+    }
+  }
+
+  return { ok: true, value: normalized };
+}
+
 export function normalizeDateAnswer(rawText: string): string {
   const trimmed = rawText.trim();
   if (!trimmed) return '';
@@ -541,7 +940,9 @@ export function normalizeDateAnswer(rawText: string): string {
 
   // Do not coerce "day after tomorrow" or explicit calendar dates / weekdays
   const hasExplicitCalendarDate =
-    /\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i.test(lower) ||
+    /\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(?:st|nd|rd|th)?\b/i.test(
+      lower
+    ) ||
     /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar)\b/i.test(lower);
 
   if (hasExplicitCalendarDate || /\bday\s+after\s+tomorrow\b/i.test(lower)) {
@@ -566,7 +967,7 @@ export function normalizeDateAnswer(rawText: string): string {
 }
 
 function matchSelectOption(text: string, options: string[]): string | null {
-  const norm = normalizeText(text).replace(/^[,\s.।!]+|[,\s.।!]+$/g, '');
+  const norm = normalizeText(text).replace(/^[,\s.।!'"‘’“”;:\-]+|[,\s.।!'"‘’“”;:\-]+$/gu, '');
   if (!norm || options.length === 0) return null;
 
   // Special-case unambiguous Yes / No handling when those options exist
@@ -603,7 +1004,7 @@ function matchSelectOption(text: string, options: string[]): string | null {
   }
 
   // Token overlap (handles "cleaning" -> "Teeth Cleaning & Polishing", "morning" -> "Morning (9:30 AM - 1:00 PM)")
-  const words = norm.split(/[\s,.;:!'"()\-/]+/).filter((w) => w.length >= 2);
+  const words = norm.split(/[\s,.;:!'"‘’“”।()\-/]+/).filter((w) => w.length >= 2);
   let bestOpt: string | null = null;
   let bestScore = 0;
 
@@ -776,7 +1177,7 @@ function prefillFieldsFromMessage(
   text: string,
   requestType: RequestTypeConfig,
   collected: Record<string, string>,
-  options?: { excludeBooleanSelectExceptKey?: string | null }
+  options?: { excludeBooleanSelectExceptKey?: string | null; now?: Date }
 ): Record<string, string> {
   const next = { ...collected };
 
@@ -784,7 +1185,7 @@ function prefillFieldsFromMessage(
     if (next[field.key]) continue;
 
     if (field.type === 'phone') {
-      const phone = extractPhone(text);
+      const phone = extractPhone(normalizeDigitsForMatching(text));
       if (phone) next[field.key] = phone;
     } else if (field.type === 'select' && field.options.length > 0) {
       const isBooleanYesNo =
@@ -801,23 +1202,40 @@ function prefillFieldsFromMessage(
       const matched = matchSelectOption(text, field.options);
       if (matched) next[field.key] = matched;
     } else if (field.type === 'date') {
-      const normalizedRel = normalizeDateAnswer(text);
-      if (normalizedRel === 'Tomorrow' || normalizedRel === 'Today') {
-        next[field.key] = normalizedRel;
+      const todayIST = getIndiaCalendarDate(options?.now);
+      const explicitCalendar = parseExplicitCalendarDate(text, todayIST);
+      if (explicitCalendar) {
+        if (explicitCalendar !== 'invalid_calendar') {
+          const explicitPhraseMatch = text.match(
+            /(?:(?:sunday|sun|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|ravivar|raviwar|somvar|somwar|mangalvar|mangalwar|budhvar|budhwar|guruvar|guruwar|shukravar|shukrawar|shanivar|shaniwar|रविवार|सोमवार|मंगलवार|मंगळवार|बुधवार|गुरुवार|शुक्रवार|शनिवार)[,\s]+)?(?:\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*,?\s*\d{4})?|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?)/iu
+          );
+          const candidateDate = explicitPhraseMatch ? explicitPhraseMatch[0].trim() : text;
+          const dateRes = validateAndNormalizeDateValue(candidateDate, 'en', options?.now);
+          if (dateRes.ok) {
+            next[field.key] = dateRes.value;
+          }
+        }
       } else {
-        const allowRelative = !hasNegatedRelativeDate(text) && !/\bday\s+after\s+tomorrow\b/i.test(text);
-        const dateMatch = text.match(
-          allowRelative
-            ? /(?:\b(today|tomorrow|kal|aaj|udya|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b|(?:^|[\s,.;:!?()'"`\-])(कल|आज|उद्या)(?=$|[\s,.;:!?()'"`\-।]))/iu
-            : /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*)\b/iu
-        );
-        if (dateMatch) {
-          const raw = (dateMatch[1] || dateMatch[2] || '').trim();
-          const lower = raw.toLowerCase();
-          if (lower === 'kal' || raw === 'कल' || raw === 'उद्या' || lower === 'udya' || lower === 'tomorrow') next[field.key] = 'Tomorrow';
-          else if (lower === 'aaj' || raw === 'आज' || lower === 'today') next[field.key] = 'Today';
-          else if (/^\d/.test(raw)) next[field.key] = raw;
-          else if (raw) next[field.key] = raw.charAt(0).toUpperCase() + raw.slice(1);
+        const normalizedRel = normalizeDateAnswer(text);
+        if (normalizedRel === 'Tomorrow' || normalizedRel === 'Today') {
+          next[field.key] = normalizedRel;
+        } else {
+          const allowRelative = !hasNegatedRelativeDate(text) && !/\bday\s+after\s+tomorrow\b/i.test(text);
+          const dateMatch = text.match(
+            allowRelative
+              ? /(?:\b(today|tomorrow|kal|aaj|udya|monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar)\b|(?:^|[\s,.;:!?()'"`\-])(कल|आज|उद्या)(?=$|[\s,.;:!?()'"`\-।]))/iu
+              : /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar)\b/iu
+          );
+          if (dateMatch) {
+            const raw = (dateMatch[1] || dateMatch[2] || '').trim();
+            const lower = raw.toLowerCase();
+            if (lower === 'kal' || raw === 'कल' || raw === 'उद्या' || lower === 'udya' || lower === 'tomorrow') next[field.key] = 'Tomorrow';
+            else if (lower === 'aaj' || raw === 'आज' || lower === 'today') next[field.key] = 'Today';
+            else if (raw) {
+              const dateRes = validateAndNormalizeDateValue(raw.charAt(0).toUpperCase() + raw.slice(1), 'en', options?.now);
+              if (dateRes.ok) next[field.key] = dateRes.value;
+            }
+          }
         }
       }
     } else if (field.type === 'time') {
@@ -1776,6 +2194,85 @@ function findMatchingRequestTypeForServiceOffer(
   return { offerReqType, matchedServiceFieldKey, matchedServiceFieldValue };
 }
 
+function resolveMatchedServiceField(
+  reqType: RequestTypeConfig,
+  business: BusinessConfig,
+  matchedServiceId: string | null | undefined
+): { field: RequestFieldConfig; value: string } | null {
+  if (!matchedServiceId) return null;
+  const srv = business.services.find((s) => s.id === matchedServiceId);
+  if (!srv) return null;
+
+  const isBooleanField = (f: RequestFieldConfig) =>
+    f.type === 'select' &&
+    f.options.length === 2 &&
+    f.options.some((o) => normalizeText(o) === 'yes') &&
+    f.options.some((o) => normalizeText(o) === 'no');
+
+  const selectFields = reqType.fields.filter(
+    (f) => f.type === 'select' && f.options.length > 0 && !isBooleanField(f)
+  );
+
+  // 1. Exact option match on any non-boolean select field (prioritizing service-named fields)
+  const sortedSelectFields = [...selectFields].sort((a, b) => {
+    const aNamed = /(?:^|_)service|\bservice\b|\btreatment\b/i.test(`${a.key} ${a.label}`) ? 0 : 1;
+    const bNamed = /(?:^|_)service|\bservice\b|\btreatment\b/i.test(`${b.key} ${b.label}`) ? 0 : 1;
+    return aNamed - bNamed;
+  });
+
+  for (const f of sortedSelectFields) {
+    const exact = f.options.find((o) => normalizeText(o) === normalizeText(srv.name));
+    if (exact) return { field: f, value: exact };
+  }
+
+  // 2. Fuzzy/keyword match against service-option select fields
+  for (const f of sortedSelectFields) {
+    const matchedOpt = matchSelectOption(srv.name, f.options);
+    if (matchedOpt) return { field: f, value: matchedOpt };
+  }
+
+  // 3. Dedicated text service field fallback
+  const namedServiceField = reqType.fields.find(
+    (f) => f.type !== 'select' && (/(?:^|_)service(?:_name|_type)?$/i.test(f.key) || /\bservice\b/i.test(f.label))
+  );
+  if (namedServiceField) {
+    return { field: namedServiceField, value: srv.name };
+  }
+
+  return null;
+}
+
+function buildCorrectionClarificationMsg(lang: SupportedLanguage): string {
+  if (lang === 'hi') {
+    return 'कृपया स्पष्ट रूप से बताएं कि आप किस विवरण को बदलना चाहते हैं और नया मान क्या रखना है (जैसे नया 10 अंकों का मोबाइल नंबर या तारीख)।';
+  }
+  if (lang === 'hinglish') {
+    return 'Please clear batayein ki aap kaunsi detail change karna chahte hain aur naya value kya hai (jaise naya 10-digit mobile number ya date).';
+  }
+  if (lang === 'mr') {
+    return 'कृपया कोणता तपशील बदलायचा आहे आणि नवीन माहिती काय ठेवायची आहे ते स्पष्ट सांगा (उदा. नवीन १० अंकी मोबाईल नंबर किंवा तारीख).';
+  }
+  return 'Could you please specify which detail you would like to update and repeat the new value?';
+}
+
+interface WorkflowDiagnosticEvent {
+  stateBeforeInterpretation: ConversationSession['state'];
+  interpreterIntent: string;
+  matchedRequestTypeId: string | null;
+  matchedServiceId: string | null;
+  updatedFieldKeys: string[];
+  usedDeterministicFallback: boolean;
+  guardBlocked: string | null;
+}
+
+function logWorkflowDiagnostics(diag: WorkflowDiagnosticEvent): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd) return;
+  const isTest = process.env.NODE_ENV === 'test' || process.argv.includes('--test');
+  if (isTest && process.env.BOLODESK_DEBUG_WORKFLOW !== 'true') return;
+  console.debug('[bolodesk:workflow]', JSON.stringify(diag));
+}
+
 export function processCustomerMessage(
   session: ConversationSession,
   business: BusinessConfig,
@@ -1785,6 +2282,7 @@ export function processCustomerMessage(
     explicitRequestTypeId?: string;
     explicitAction?: 'confirm' | 'cancel';
     existingLinkedRequest?: ServiceRequestRecord | null;
+    now?: Date;
   }
 ): EngineProcessResult {
   const text = rawText.trim();
@@ -1872,11 +2370,25 @@ export function processCustomerMessage(
     };
   };
 
+  // Guard: an already-submitted conversation must never create a second duplicate submission
+  if (workingSession.state === 'submitted' && !options?.explicitRequestTypeId && options?.explicitAction === 'confirm') {
+    const linked = options?.existingLinkedRequest;
+    const refId = linked?.id || workingSession.linkedRequestId || null;
+    const linkedStatus = linked?.status || 'pending';
+    return replyWith(
+      buildSubmittedStatusReply(business, workingSession.language, refId, linkedStatus),
+      'submitted',
+      undefined,
+      null,
+      'request_status'
+    );
+  }
+
   // 2. If user is awaiting confirmation
   if (workingSession.state === 'awaiting_confirmation' && workingSession.activeRequestTypeId) {
     const activeReq = business.requestTypes.find((r) => r.id === workingSession.activeRequestTypeId);
     if (activeReq) {
-      if (options?.explicitAction === 'confirm' || isAffirmative(text)) {
+      const submitAwaitingConfirmation = (): EngineProcessResult => {
         const reqId = generateReqId();
         const data = workingSession.collectedData;
         const nameKey = activeReq.fields.find((f) => f.key.includes('name'))?.key;
@@ -1937,6 +2449,10 @@ export function processCustomerMessage(
           },
           createdOrUpdatedRequest: newRequest,
         };
+      };
+
+      if (options?.explicitAction === 'confirm') {
+        return submitAwaitingConfirmation();
       }
 
       const isConfirmationCancel =
@@ -1947,7 +2463,7 @@ export function processCustomerMessage(
           return norm === nw || norm.startsWith(`${nw} `) || norm.includes(` ${nw}`);
         });
 
-      if (options?.explicitAction === 'cancel' || isConfirmationCancel) {
+      if (options?.explicitAction === 'cancel' || (isConfirmationCancel && !hasExplicitCorrectionCue(text))) {
         return replyWith(buildCancelDraftReply(workingSession.language, false), 'idle', {
           activeRequestTypeId: null,
           collectedData: {},
@@ -1958,17 +2474,57 @@ export function processCustomerMessage(
         });
       }
 
-      const updated = prefillFieldsFromMessage(text, activeReq, {});
-      if (Object.keys(updated).length > 0) {
-        const merged = { ...workingSession.collectedData, ...updated };
+      // Check field updates / correction cues BEFORE natural-language confirmation
+      const isBooleanSelectField = (field: RequestFieldConfig): boolean =>
+        field.type === 'select' &&
+        field.options.length > 0 &&
+        field.options.length <= 2 &&
+        field.options.every((opt) => /^(?:yes|no|हाँ|नहीं|होय|नाही)$/iu.test(opt.trim()));
+      const updated = prefillFieldsFromMessage(text, activeReq, {}, { now: options?.now });
+      const rawNormForConfirm = normalizeForGrounding(text);
+      const rawTokensForConfirm = tokenizeForGrounding(text);
+      const changedEntries = Object.entries(updated).filter(([k, v]) => {
+        if (!v || v === workingSession.collectedData[k]) return false;
+        const field = activeReq.fields.find((f) => f.key === k);
+        if (field && isBooleanSelectField(field)) {
+          const mentionsField =
+            containsGroundedPhraseOrTokens(rawNormForConfirm, rawTokensForConfirm, field.label) ||
+            /\b(?:visit|first\s*time)\b/i.test(text);
+          if (!hasExplicitCorrectionCue(text) && !mentionsField) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (changedEntries.length > 0) {
+        const merged = { ...workingSession.collectedData };
+        const correctedKeys = new Set<string>();
+        for (const [k, v] of changedEntries) {
+          merged[k] = v;
+          correctedKeys.add(k);
+        }
         return replyWith(
           buildConfirmationText(activeReq, merged, workingSession.language),
           'awaiting_confirmation',
           {
             collectedData: merged,
-            fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, null, false),
+            fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, null, false, correctedKeys),
           }
         );
+      }
+
+      if (hasExplicitCorrectionCue(text)) {
+        return replyWith(
+          buildCorrectionClarificationMsg(workingSession.language),
+          'awaiting_confirmation',
+          undefined,
+          null,
+          'clarification_needed'
+        );
+      }
+
+      if (isExplicitNaturalConfirmation(text)) {
+        return submitAwaitingConfirmation();
       }
 
       return replyWith(
@@ -2071,11 +2627,14 @@ export function processCustomerMessage(
         } else if (pendingField.type === 'date') {
           const faqRes = answerSideFaqIfGenuine();
           if (faqRes) return faqRes;
-          const normalizedValue = normalizeDateAnswer(text);
-          if (normalizedValue.length < 2) {
-            return replyWith(getFieldPrompt(pendingField, workingSession.language), 'collecting_fields');
+          const dateRes = validateAndNormalizeDateValue(text, workingSession.language, options?.now);
+          if (!dateRes.ok) {
+            return replyWith(
+              dateRes.errorMessage || getFieldPrompt(pendingField, workingSession.language),
+              'collecting_fields'
+            );
           }
-          collected[pendingField.key] = normalizedValue;
+          collected[pendingField.key] = dateRes.value;
         } else if (pendingField.type === 'address') {
           const faqRes = answerSideFaqIfGenuine();
           if (faqRes) return faqRes;
@@ -2136,6 +2695,7 @@ export function processCustomerMessage(
         ? collected
         : prefillFieldsFromMessage(text, activeReq, collected, {
             excludeBooleanSelectExceptKey: pendingField?.key ?? null,
+            now: options?.now,
           });
       const nextField = findNextPendingField(activeReq, merged, askedOptional, nextPendingAddressDetailKey);
 
@@ -2221,6 +2781,7 @@ export function processCustomerMessage(
       }
       const collected = prefillFieldsFromMessage(text, offerReqType, initialCollected, {
         excludeBooleanSelectExceptKey: null,
+        now: options?.now,
       });
       const askedOptional: string[] = [];
       const nextField = findNextPendingField(offerReqType, collected, askedOptional);
@@ -2273,6 +2834,7 @@ export function processCustomerMessage(
   if (matchedReqType) {
     const collected = prefillFieldsFromMessage(text, matchedReqType, {}, {
       excludeBooleanSelectExceptKey: null,
+      now: options?.now,
     });
     const askedOptional: string[] = [];
     const nextField = findNextPendingField(matchedReqType, collected, askedOptional);
@@ -2366,55 +2928,153 @@ export function processCustomerMessage(
   return replyWith(fallbackMsg, 'idle', undefined, null, 'fallback');
 }
 
+function hasBooleanSemanticEvidenceInRaw(rawNorm: string, targetYesNo: 'yes' | 'no'): boolean {
+  if (targetYesNo === 'yes') {
+    return (
+      /\b(?:first\s+time|first\s+visit|new\s+patient|pahli\s+baar|pehli\s+baar|pahilyaanda)\b/i.test(rawNorm) ||
+      /(?:पहली\s*बार|पहिल्यांदा)/u.test(rawNorm)
+    );
+  }
+  return (
+    /\b(?:visited\s+before|already\s+visited|returning\s+patient|existing\s+patient|regular\s+patient|pehle\s+aa|aadhi\s+aalo)\b/i.test(
+      rawNorm
+    ) || /(?:पहले\s*(?:भी\s*)?आ|आधी\s*आलो|नियमित\s*रुग्ण)/u.test(rawNorm)
+  );
+}
+
+function isAddressUpdateGroundedInRaw(
+  proposedValue: string,
+  evidenceText: string,
+  rawText: string
+): boolean {
+  const rawNorm = normalizeForGrounding(rawText);
+  const rawTokens = tokenizeForGrounding(rawText);
+  if (evidenceText.trim()) {
+    return containsGroundedPhraseOrTokens(rawNorm, rawTokens, evidenceText);
+  }
+  if (proposedValue.trim()) {
+    return containsGroundedPhraseOrTokens(rawNorm, rawTokens, proposedValue);
+  }
+  return false;
+}
+
 function validateAndNormalizeInterpretedField(
   field: RequestFieldConfig,
   proposedValue: string,
-  evidenceText: string
-): { ok: true; value: string } | { ok: false; errorType: 'phone' | 'select' | 'empty' } {
+  evidenceText: string,
+  rawText: string,
+  lang: SupportedLanguage = 'en',
+  now: Date = new Date()
+):
+  | { ok: true; value: string }
+  | {
+      ok: false;
+      errorType: 'phone' | 'select' | 'empty' | 'ungrounded' | 'date_past' | 'date_weekday_mismatch' | 'date_invalid';
+      errorMessage?: string;
+    } {
   const candidate = proposedValue.trim() || evidenceText.trim();
   if (!candidate) {
     return { ok: false, errorType: 'empty' };
   }
 
+  const rawNorm = normalizeForGrounding(rawText);
+  const rawTokens = tokenizeForGrounding(rawText);
+  const rawDigits = normalizeDigitsForMatching(rawText);
+
   if (field.type === 'phone') {
-    const phone = extractPhone(proposedValue) || extractPhone(evidenceText);
+    const phone =
+      extractPhone(normalizeDigitsForMatching(proposedValue)) ||
+      extractPhone(normalizeDigitsForMatching(evidenceText));
     if (!phone) {
       return { ok: false, errorType: 'phone' };
+    }
+    const rawCompactDigits = rawDigits.replace(/[\s-]+/g, '');
+    if (!rawCompactDigits.includes(phone)) {
+      return { ok: false, errorType: 'ungrounded' };
+    }
+    if (evidenceText.trim()) {
+      const evDigits = normalizeDigitsForMatching(evidenceText).replace(/\D/g, '');
+      if (evDigits && !evDigits.includes(phone)) {
+        return { ok: false, errorType: 'ungrounded' };
+      }
     }
     return { ok: true, value: phone };
   }
 
   if (field.type === 'select' && field.options.length > 0) {
-    const exact = field.options.find(
-      (opt) => normalizeText(opt) === normalizeText(candidate)
-    );
-    if (exact) {
-      return { ok: true, value: exact };
-    }
-    const matched = matchSelectOption(candidate, field.options) || matchSelectOption(evidenceText, field.options);
+    const exact = field.options.find((opt) => normalizeText(opt) === normalizeText(candidate));
+    const matched = exact || matchSelectOption(candidate, field.options) || matchSelectOption(evidenceText, field.options);
     if (!matched) {
       return { ok: false, errorType: 'select' };
     }
+
+    // Grounding check: evidence_text (if provided) must exist as whole token/phrase in rawText,
+    // and either evidence/rawText must match the option or carry explicit semantic Yes/No cues.
+    const evTrim = evidenceText.trim();
+    if (evTrim && !containsGroundedPhraseOrTokens(rawNorm, rawTokens, evTrim)) {
+      return { ok: false, errorType: 'ungrounded' };
+    }
+
+    const supportSource = evTrim || rawText;
+    const supportMatch = matchSelectOption(supportSource, field.options);
+    const rawMatch = matchSelectOption(rawText, field.options);
+    const isYesNoOpt = normalizeText(matched) === 'yes' || normalizeText(matched) === 'no';
+    const hasSemanticYesNo =
+      isYesNoOpt &&
+      hasBooleanSemanticEvidenceInRaw(rawNorm, normalizeText(matched) === 'yes' ? 'yes' : 'no');
+
+    if (supportMatch !== matched && rawMatch !== matched && !hasSemanticYesNo) {
+      return { ok: false, errorType: 'ungrounded' };
+    }
+
     return { ok: true, value: matched };
   }
 
   if (field.type === 'date') {
-    const normalized = normalizeDateAnswer(candidate);
-    if (normalized.length < 2) {
-      return { ok: false, errorType: 'empty' };
+    const evTrim = evidenceText.trim();
+    const stripOrdinal = (s: string) => s.replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, '$1');
+    const dateRawNorm = stripOrdinal(rawNorm);
+    const dateRawTokens = dateRawNorm ? dateRawNorm.split(' ').filter(Boolean) : [];
+    const groundedByEv = evTrim
+      ? containsGroundedPhraseOrTokens(dateRawNorm, dateRawTokens, stripOrdinal(evTrim))
+      : false;
+    const groundedByCand = containsGroundedPhraseOrTokens(dateRawNorm, dateRawTokens, stripOrdinal(candidate));
+    const relRaw = normalizeDateAnswer(rawText);
+    const relCand = normalizeDateAnswer(candidate);
+    const groundedByRel =
+      (relCand === 'Tomorrow' || relCand === 'Today') && relRaw === relCand;
+
+    if (evTrim ? !groundedByEv : !groundedByCand && !groundedByRel) {
+      return { ok: false, errorType: 'ungrounded' };
     }
-    return { ok: true, value: normalized };
+
+    const dateRes = validateAndNormalizeDateValue(candidate, lang, now);
+    if (!dateRes.ok) {
+      return { ok: false, errorType: dateRes.errorType, errorMessage: dateRes.errorMessage };
+    }
+    return { ok: true, value: dateRes.value };
   }
 
   if (field.type === 'time') {
+    const evTrim = evidenceText.trim();
+    if (evTrim && !containsGroundedPhraseOrTokens(rawNorm, rawTokens, evTrim)) {
+      return { ok: false, errorType: 'ungrounded' };
+    }
     const timeMatch = candidate.match(
       /\b((?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*(?:am|pm)|(?:[01]?\d|2[0-3]):[0-5]\d)\b/i
     );
     if (timeMatch) {
-      return { ok: true, value: timeMatch[1].replace(/\s+/g, ' ').trim().toUpperCase() };
+      const normalizedTime = timeMatch[1].replace(/\s+/g, ' ').trim().toUpperCase();
+      if (!evTrim && !containsGroundedPhraseOrTokens(rawNorm, rawTokens, normalizedTime)) {
+        return { ok: false, errorType: 'ungrounded' };
+      }
+      return { ok: true, value: normalizedTime };
     }
     if (candidate.length < 2) {
       return { ok: false, errorType: 'empty' };
+    }
+    if (!evTrim && !containsGroundedPhraseOrTokens(rawNorm, rawTokens, candidate)) {
+      return { ok: false, errorType: 'ungrounded' };
     }
     return { ok: true, value: candidate };
   }
@@ -2424,11 +3084,26 @@ function validateAndNormalizeInterpretedField(
     if (cleanedName.length < 2) {
       return { ok: false, errorType: 'empty' };
     }
+    const evTrim = evidenceText.trim();
+    if (evTrim && !containsGroundedPhraseOrTokens(rawNorm, rawTokens, evTrim)) {
+      return { ok: false, errorType: 'ungrounded' };
+    }
+    if (!containsGroundedPhraseOrTokens(rawNorm, rawTokens, cleanedName)) {
+      return { ok: false, errorType: 'ungrounded' };
+    }
     return { ok: true, value: cleanedName };
   }
 
   if (candidate.length < 2) {
     return { ok: false, errorType: 'empty' };
+  }
+  const evTrim = evidenceText.trim();
+  if (evTrim) {
+    if (!containsGroundedPhraseOrTokens(rawNorm, rawTokens, evTrim)) {
+      return { ok: false, errorType: 'ungrounded' };
+    }
+  } else if (!containsGroundedPhraseOrTokens(rawNorm, rawTokens, candidate)) {
+    return { ok: false, errorType: 'ungrounded' };
   }
   return { ok: true, value: candidate };
 }
@@ -2490,10 +3165,28 @@ export function applySemanticInterpretation(
     explicitRequestTypeId?: string;
     explicitAction?: 'confirm' | 'cancel';
     existingLinkedRequest?: ServiceRequestRecord | null;
+    now?: Date;
   }
 ): EngineProcessResult {
   const text = rawText.trim();
+  const clockNow = options?.now ?? new Date();
   const now = new Date().toISOString();
+  const stateBeforeInterpretation = session.state;
+  const updatedFieldKeys: string[] = [];
+  let usedDeterministicFallback = false;
+  let guardBlocked: string | null = null;
+
+  const emitDiagnostics = () => {
+    logWorkflowDiagnostics({
+      stateBeforeInterpretation,
+      interpreterIntent: interpretation.intent,
+      matchedRequestTypeId: interpretation.matched_request_type_id,
+      matchedServiceId: interpretation.matched_service_id,
+      updatedFieldKeys: [...new Set(updatedFieldKeys)],
+      usedDeterministicFallback,
+      guardBlocked,
+    });
+  };
 
   // Preserve session language for purely numeric/punctuation inputs; otherwise respect validated detected_language
   const hasLinguisticChars = /[a-zA-Z\u0900-\u097F]/.test(text);
@@ -2521,6 +3214,7 @@ export function applySemanticInterpretation(
   // 1. Deterministic escalation guard + semantic escalation intent
   const urgentMatch = matchesAnyPhrase(text, business.escalationRules.autoEscalateUrgentKeywords);
   if (urgentMatch) {
+    emitDiagnostics();
     return escalateConversationSession(
       workingSession,
       business,
@@ -2539,6 +3233,7 @@ export function applySemanticInterpretation(
         (humanMatch
           ? `Customer requested human assistance ("${humanMatch}")`
           : 'Customer requested human assistance');
+      emitDiagnostics();
       return escalateConversationSession(
         workingSession,
         business,
@@ -2558,6 +3253,7 @@ export function applySemanticInterpretation(
     intent?: string,
     extraMetadata?: { serviceName?: string; candidateServices?: string[] }
   ): EngineProcessResult => {
+    emitDiagnostics();
     const assistantMsg: ChatMessage = {
       id: uid('msg'),
       role: 'assistant',
@@ -2609,14 +3305,33 @@ export function applySemanticInterpretation(
     );
   }
 
-  // 3. Awaiting confirmation state — NEVER auto-submit without explicit confirmation
+  const prevAssistantMsg = session.messages[session.messages.length - 1];
+
+  // Guard: already-submitted conversation must NEVER create a duplicate submission
+  if (
+    workingSession.state === 'submitted' &&
+    !options?.explicitRequestTypeId &&
+    (options?.explicitAction === 'confirm' ||
+      (interpretation.intent === 'confirmation' && prevAssistantMsg?.metadata?.intent !== 'service_detail'))
+  ) {
+    guardBlocked = 'already_submitted';
+    const linked = options?.existingLinkedRequest;
+    const refId = linked?.id || workingSession.linkedRequestId || null;
+    const linkedStatus = linked?.status || 'pending';
+    return replyWith(
+      buildSubmittedStatusReply(business, lang, refId, linkedStatus),
+      'submitted',
+      undefined,
+      null,
+      'request_status'
+    );
+  }
+
+  // 3. Awaiting confirmation state — corrections & side checks ALWAYS take priority over natural confirmation
   if (workingSession.state === 'awaiting_confirmation' && workingSession.activeRequestTypeId) {
     const activeReq = business.requestTypes.find((r) => r.id === workingSession.activeRequestTypeId);
     if (activeReq) {
-      if (
-        (options?.explicitAction === 'confirm' || interpretation.intent === 'confirmation') &&
-        !isExplicitCancellation(text)
-      ) {
+      const submitAwaitingConfirmation = (): EngineProcessResult => {
         const reqId = generateReqId();
         const data = workingSession.collectedData;
         const nameKey = activeReq.fields.find((f) => f.key.includes('name'))?.key;
@@ -2663,6 +3378,7 @@ export function applySemanticInterpretation(
           updatedAt: new Date().toISOString(),
         };
 
+        emitDiagnostics();
         return {
           session: {
             ...workingSession,
@@ -2676,9 +3392,21 @@ export function applySemanticInterpretation(
           },
           createdOrUpdatedRequest: newRequest,
         };
+      };
+
+      // 3a. Explicit UI Confirm button
+      if (options?.explicitAction === 'confirm') {
+        return submitAwaitingConfirmation();
       }
 
-      if (options?.explicitAction === 'cancel' || interpretation.intent === 'cancellation') {
+      const rawCorrectionCue = hasExplicitCorrectionCue(text);
+      const hasCorrCue = rawCorrectionCue || interpretation.intent === 'field_correction';
+
+      // 3b. Explicit cancellation
+      if (
+        options?.explicitAction === 'cancel' ||
+        ((interpretation.intent === 'cancellation' || isExplicitCancellation(text)) && !hasCorrCue)
+      ) {
         return replyWith(buildCancelDraftReply(lang, false), 'idle', {
           activeRequestTypeId: null,
           collectedData: {},
@@ -2689,87 +3417,212 @@ export function applySemanticInterpretation(
         });
       }
 
-      // Field corrections during awaiting_confirmation (require explicit correction flag for validated fields)
-      if (interpretation.field_updates.length > 0) {
-        const merged = { ...workingSession.collectedData };
-        const correctedKeys = new Set<string>();
-        let validationErrorMsg: string | null = null;
-        let nextPendingAddressDetailKey: string | null = null;
-        let didApplyChange = false;
+      // 3c. Process field corrections / updates BEFORE considering natural-language confirmation
+      const merged = { ...workingSession.collectedData };
+      const correctedKeys = new Set<string>();
+      let validationErrorMsg: string | null = null;
+      let nextPendingAddressDetailKey: string | null = null;
+      let didApplyChange = false;
 
+      if (interpretation.field_updates.length > 0) {
+        const rawNormConfirm = normalizeForGrounding(text);
+        const rawTokensConfirm = tokenizeForGrounding(text);
+        const isBoolSelect = (f: RequestFieldConfig): boolean =>
+          f.type === 'select' &&
+          f.options.length > 0 &&
+          f.options.length <= 2 &&
+          f.options.every((opt) => /^(?:yes|no|हाँ|नहीं|होय|नाही)$/iu.test(opt.trim()));
         for (const upd of interpretation.field_updates) {
           const field = activeReq.fields.find((f) => f.key === upd.field_key);
           if (!field) continue;
+
+          if (isBoolSelect(field) && isExplicitNaturalConfirmation(text) && !hasCorrCue && !upd.is_correction) {
+            const mentionsField =
+              containsGroundedPhraseOrTokens(rawNormConfirm, rawTokensConfirm, field.label) ||
+              /\b(?:visit|first\s*time)\b/i.test(text);
+            if (!mentionsField) {
+              continue;
+            }
+          }
+
           const existingVal = merged[field.key];
           const existingStatus = workingSession.fieldStates?.[field.key];
-          if (existingVal && existingStatus !== 'missing' && existingStatus !== 'proposed' && !upd.is_correction) {
+          const allowCorrection =
+            upd.is_correction ||
+            hasCorrCue ||
+            (interpretation.intent === 'confirmation' && existingStatus !== 'confirmed');
+
+          if (existingVal && existingStatus !== 'missing' && existingStatus !== 'proposed' && !allowCorrection) {
             continue;
           }
+
           if (upd.skip_requested && !field.required) {
-            delete merged[field.key];
-            if (upd.is_correction) correctedKeys.add(field.key);
-            didApplyChange = true;
+            if (field.key in merged) {
+              delete merged[field.key];
+              correctedKeys.add(field.key);
+              updatedFieldKeys.push(field.key);
+              didApplyChange = true;
+            }
             continue;
           }
-          const validated = validateAndNormalizeInterpretedField(field, upd.proposed_value, upd.evidence_text);
+
+          if (field.type === 'address') {
+            if (!isAddressUpdateGroundedInRaw(upd.proposed_value, upd.evidence_text, text)) {
+              guardBlocked = guardBlocked || 'ungrounded_field_update';
+              continue;
+            }
+            const addrVal = (upd.proposed_value || upd.evidence_text).trim();
+            if (addrVal.length < 2) continue;
+            if (addrVal === existingVal && !upd.is_correction && !hasCorrCue) continue;
+            merged[field.key] = addrVal;
+            correctedKeys.add(field.key);
+            updatedFieldKeys.push(field.key);
+            didApplyChange = true;
+            if (!hasHouseOrLandmarkDetail(addrVal)) {
+              nextPendingAddressDetailKey = field.key;
+            }
+            continue;
+          }
+
+          const validated = validateAndNormalizeInterpretedField(
+            field,
+            upd.proposed_value,
+            upd.evidence_text,
+            text,
+            lang,
+            clockNow
+          );
           if (!validated.ok) {
             if (validated.errorType === 'phone') validationErrorMsg = buildInvalidPhoneMsg(lang);
             else if (validated.errorType === 'select') validationErrorMsg = buildInvalidSelectMsg(field.options, lang);
+            else if (
+              validated.errorType === 'date_past' ||
+              validated.errorType === 'date_weekday_mismatch' ||
+              validated.errorType === 'date_invalid'
+            ) {
+              validationErrorMsg = validated.errorMessage || buildDateValidationErrorMsg(validated.errorType, lang);
+              guardBlocked = validated.errorType;
+            } else if (validated.errorType === 'ungrounded') {
+              guardBlocked = guardBlocked || 'ungrounded_field_update';
+            }
+            continue;
+          }
+
+          if (validated.value === existingVal && !upd.is_correction && !hasCorrCue) {
             continue;
           }
           merged[field.key] = validated.value;
-          if (upd.is_correction) correctedKeys.add(field.key);
+          correctedKeys.add(field.key);
+          updatedFieldKeys.push(field.key);
           didApplyChange = true;
-          if (field.type === 'address' && !hasHouseOrLandmarkDetail(validated.value)) {
-            nextPendingAddressDetailKey = field.key;
-          }
-        }
-
-        if (validationErrorMsg && !didApplyChange) {
-          return replyWith(validationErrorMsg, 'awaiting_confirmation', undefined, null, 'clarification_needed');
-        }
-
-        if (nextPendingAddressDetailKey) {
-          const addrField = activeReq.fields.find((f) => f.key === nextPendingAddressDetailKey)!;
-          return replyWith(
-            getAddressDetailPrompt(merged[addrField.key], addrField, lang),
-            'collecting_fields',
-            {
-              collectedData: merged,
-              fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, nextPendingAddressDetailKey, false, correctedKeys),
-              pendingFieldKey: addrField.key,
-              pendingAddressDetailKey: nextPendingAddressDetailKey,
-            }
-          );
-        }
-
-        if (didApplyChange) {
-          return replyWith(
-            buildConfirmationText(activeReq, merged, lang),
-            'awaiting_confirmation',
-            {
-              collectedData: merged,
-              fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, null, false, correctedKeys),
-            },
-            null,
-            'confirm_request'
-          );
         }
       }
 
-      // Side FAQ/info query during awaiting_confirmation
-      const sideInfoDuringConfirm = buildInfoResponseFromInterpretation(business, interpretation, lang);
-      if (sideInfoDuringConfirm) {
+      // 3c-ii. Check matched_service_id service switch/correction during awaiting_confirmation
+      if (
+        !interpretation.service_ambiguity.is_ambiguous &&
+        interpretation.matched_service_id &&
+        !interpretation.pricing_query &&
+        interpretation.intent !== 'service_detail' &&
+        interpretation.intent !== 'faq'
+      ) {
+        const srvMapping = resolveMatchedServiceField(activeReq, business, interpretation.matched_service_id);
+        if (srvMapping) {
+          const existingVal = merged[srvMapping.field.key];
+          if (
+            (!existingVal || (srvMapping.value !== existingVal && (hasCorrCue || interpretation.intent === 'confirmation')))
+          ) {
+            merged[srvMapping.field.key] = srvMapping.value;
+            correctedKeys.add(srvMapping.field.key);
+            updatedFieldKeys.push(srvMapping.field.key);
+            didApplyChange = true;
+          }
+        }
+      }
+
+      if (validationErrorMsg && !didApplyChange) {
+        guardBlocked = guardBlocked || 'correction_validation_error';
+        return replyWith(validationErrorMsg, 'awaiting_confirmation', undefined, null, 'clarification_needed');
+      }
+
+      if (nextPendingAddressDetailKey) {
+        if (interpretation.intent === 'confirmation') {
+          guardBlocked = 'correction_blocked_confirmation';
+        }
+        const addrField = activeReq.fields.find((f) => f.key === nextPendingAddressDetailKey)!;
         return replyWith(
-          `${sideInfoDuringConfirm.reply}\n\n${buildConfirmationText(activeReq, workingSession.collectedData, lang)}`,
-          'awaiting_confirmation',
-          undefined,
-          null,
-          sideInfoDuringConfirm.intent
+          getAddressDetailPrompt(merged[addrField.key], addrField, lang),
+          'collecting_fields',
+          {
+            collectedData: merged,
+            fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, nextPendingAddressDetailKey, false, correctedKeys),
+            pendingFieldKey: addrField.key,
+            pendingAddressDetailKey: nextPendingAddressDetailKey,
+          }
         );
       }
 
-      // Re-prompt confirmation
+      if (didApplyChange) {
+        if (interpretation.intent === 'confirmation') {
+          guardBlocked = 'correction_blocked_confirmation';
+        }
+        return replyWith(
+          buildConfirmationText(activeReq, merged, lang),
+          'awaiting_confirmation',
+          {
+            collectedData: merged,
+            fieldStates: syncFieldStates(activeReq, merged, workingSession.fieldStates, null, false, correctedKeys),
+          },
+          null,
+          'confirm_request'
+        );
+      }
+
+      if (hasCorrCue) {
+        guardBlocked = 'correction_missing_value';
+        return replyWith(
+          buildCorrectionClarificationMsg(lang),
+          'awaiting_confirmation',
+          undefined,
+          null,
+          'clarification_needed'
+        );
+      }
+
+      // 3d. Side FAQ/info query during awaiting_confirmation
+      const sideInfoDuringConfirm = buildInfoResponseFromInterpretation(business, interpretation, lang);
+      if (sideInfoDuringConfirm || looksLikeQuestionOrInfoInquiry(text)) {
+        if (interpretation.intent === 'confirmation') {
+          guardBlocked = 'info_query_blocked_confirmation';
+        }
+        if (sideInfoDuringConfirm) {
+          return replyWith(
+            `${sideInfoDuringConfirm.reply}\n\n${buildConfirmationText(activeReq, workingSession.collectedData, lang)}`,
+            'awaiting_confirmation',
+            undefined,
+            null,
+            sideInfoDuringConfirm.intent
+          );
+        }
+        return replyWith(
+          buildConfirmationText(activeReq, workingSession.collectedData, lang),
+          'awaiting_confirmation',
+          undefined,
+          null,
+          'confirm_request'
+        );
+      }
+
+      // 3e. Natural-language confirmation — strictly requires explicit affirmative raw utterance check
+      if (isExplicitNaturalConfirmation(text) && (interpretation.intent === 'confirmation' || interpretation.field_updates.length === 0)) {
+        return submitAwaitingConfirmation();
+      }
+
+      if (interpretation.intent === 'confirmation') {
+        guardBlocked = 'non_affirmative_confirmation';
+      }
+
+      // Re-prompt confirmation without submitting
       return replyWith(
         buildConfirmationText(activeReq, workingSession.collectedData, lang),
         'awaiting_confirmation',
@@ -2784,7 +3637,7 @@ export function applySemanticInterpretation(
   if (workingSession.state === 'collecting_fields' && workingSession.activeRequestTypeId) {
     const activeReq = business.requestTypes.find((r) => r.id === workingSession.activeRequestTypeId);
     if (activeReq) {
-      if (options?.explicitAction === 'cancel' || interpretation.intent === 'cancellation') {
+      if (options?.explicitAction === 'cancel' || (interpretation.intent === 'cancellation' && !hasExplicitCorrectionCue(text))) {
         return replyWith(buildCancelDraftReply(lang, true), 'idle', {
           activeRequestTypeId: null,
           collectedData: {},
@@ -2795,12 +3648,20 @@ export function applySemanticInterpretation(
         });
       }
 
-      const pendingField = findNextPendingField(
-        activeReq,
-        workingSession.collectedData,
-        workingSession.askedOptionalKeys,
-        workingSession.pendingAddressDetailKey
-      );
+      const explicitPending = workingSession.pendingFieldKey
+        ? activeReq.fields.find((f) => f.key === workingSession.pendingFieldKey)
+        : undefined;
+      const pendingField =
+        explicitPending &&
+        (!workingSession.collectedData[explicitPending.key] ||
+          workingSession.pendingAddressDetailKey === explicitPending.key)
+          ? explicitPending
+          : findNextPendingField(
+              activeReq,
+              workingSession.collectedData,
+              workingSession.askedOptionalKeys,
+              workingSession.pendingAddressDetailKey
+            );
 
       // Ambiguous or generic pricing side-inquiry mid-collection: clarify without dropping progress
       const candidateServices = interpretation.service_ambiguity.is_ambiguous
@@ -2839,8 +3700,9 @@ export function applySemanticInterpretation(
       let fieldValidationError: string | null = null;
       let requiredSkipBlocked: RequestFieldConfig | null = null;
       let updatedAnyField = false;
+      const hasCorrCue = hasExplicitCorrectionCue(text) || interpretation.intent === 'field_correction';
 
-      // Apply validated field updates (never silently overwrite non-missing validated/confirmed/committed fields unless is_correction === true)
+      // Apply validated, evidence-grounded field updates
       for (const upd of interpretation.field_updates) {
         const field = activeReq.fields.find((f) => f.key === upd.field_key);
         if (!field) continue;
@@ -2848,13 +3710,14 @@ export function applySemanticInterpretation(
         const existingVal = collected[field.key];
         const existingStatus = workingSession.fieldStates?.[field.key];
         const isAwaitingAddrDetailForThisField = nextPendingAddressDetailKey === field.key;
+        const effectiveIsCorrection = upd.is_correction || hasCorrCue;
 
         if (
           existingVal &&
           existingStatus !== 'missing' &&
           existingStatus !== 'proposed' &&
           !isAwaitingAddrDetailForThisField &&
-          !upd.is_correction
+          !effectiveIsCorrection
         ) {
           continue;
         }
@@ -2873,8 +3736,12 @@ export function applySemanticInterpretation(
         }
 
         if (field.type === 'address') {
+          if (!isAddressUpdateGroundedInRaw(upd.proposed_value, upd.evidence_text, text)) {
+            guardBlocked = guardBlocked || 'ungrounded_field_update';
+            continue;
+          }
           const detailRaw = (upd.proposed_value || upd.evidence_text).trim();
-          if (isAwaitingAddrDetailForThisField && collected[field.key] && !upd.is_correction) {
+          if (isAwaitingAddrDetailForThisField && collected[field.key] && !effectiveIsCorrection) {
             const mergedAddr = mergeAddressWithDetail(collected[field.key], detailRaw || text);
             if (!hasHouseOrLandmarkDetail(mergedAddr)) {
               fieldValidationError = getAddressDetailPrompt(collected[field.key], field, lang);
@@ -2882,6 +3749,7 @@ export function applySemanticInterpretation(
             }
             collected[field.key] = mergedAddr;
             nextPendingAddressDetailKey = null;
+            updatedFieldKeys.push(field.key);
             updatedAnyField = true;
           } else {
             if (detailRaw.length < 2) {
@@ -2889,7 +3757,8 @@ export function applySemanticInterpretation(
               continue;
             }
             collected[field.key] = detailRaw;
-            if (upd.is_correction) correctedKeys.add(field.key);
+            if (effectiveIsCorrection) correctedKeys.add(field.key);
+            updatedFieldKeys.push(field.key);
             updatedAnyField = true;
             if (!hasHouseOrLandmarkDetail(detailRaw)) {
               nextPendingAddressDetailKey = field.key;
@@ -2900,18 +3769,62 @@ export function applySemanticInterpretation(
           continue;
         }
 
-        const validated = validateAndNormalizeInterpretedField(field, upd.proposed_value, upd.evidence_text);
+        const validated = validateAndNormalizeInterpretedField(
+          field,
+          upd.proposed_value,
+          upd.evidence_text,
+          text,
+          lang,
+          clockNow
+        );
         if (!validated.ok) {
-          if (pendingField?.key === field.key || upd.is_correction || interpretation.field_updates.length === 1) {
+          if (validated.errorType === 'ungrounded') {
+            guardBlocked = guardBlocked || 'ungrounded_field_update';
+          }
+          if (pendingField?.key === field.key || effectiveIsCorrection || interpretation.field_updates.length === 1) {
             if (validated.errorType === 'phone') fieldValidationError = buildInvalidPhoneMsg(lang);
             else if (validated.errorType === 'select') fieldValidationError = buildInvalidSelectMsg(field.options, lang);
-            else fieldValidationError = getFieldPrompt(field, lang);
+            else if (
+              validated.errorType === 'date_past' ||
+              validated.errorType === 'date_weekday_mismatch' ||
+              validated.errorType === 'date_invalid'
+            ) {
+              fieldValidationError = validated.errorMessage || buildDateValidationErrorMsg(validated.errorType, lang);
+              guardBlocked = validated.errorType;
+            } else if (validated.errorType !== 'ungrounded') {
+              fieldValidationError = getFieldPrompt(field, lang);
+            }
           }
           continue;
         }
         collected[field.key] = validated.value;
-        if (upd.is_correction) correctedKeys.add(field.key);
+        if (effectiveIsCorrection) correctedKeys.add(field.key);
+        updatedFieldKeys.push(field.key);
         updatedAnyField = true;
+      }
+
+      // Map matched_service_id onto configured service field if not already handled
+      if (
+        !interpretation.service_ambiguity.is_ambiguous &&
+        interpretation.matched_service_id &&
+        !interpretation.pricing_query &&
+        interpretation.intent !== 'service_detail' &&
+        interpretation.intent !== 'faq'
+      ) {
+        const srvMapping = resolveMatchedServiceField(activeReq, business, interpretation.matched_service_id);
+        if (srvMapping) {
+          const existingVal = collected[srvMapping.field.key];
+          if (!existingVal) {
+            collected[srvMapping.field.key] = srvMapping.value;
+            updatedFieldKeys.push(srvMapping.field.key);
+            updatedAnyField = true;
+          } else if (srvMapping.value !== existingVal && hasCorrCue) {
+            collected[srvMapping.field.key] = srvMapping.value;
+            correctedKeys.add(srvMapping.field.key);
+            updatedFieldKeys.push(srvMapping.field.key);
+            updatedAnyField = true;
+          }
+        }
       }
 
       // Handle skip_optional intent even if field_updates array was empty
@@ -2929,6 +3842,132 @@ export function applySemanticInterpretation(
 
       // Check side question (FAQ / service / hours / contact)
       const sideInfo = buildInfoResponseFromInterpretation(business, interpretation, lang);
+
+      // Constrained deterministic fallback for the CURRENT pendingField ONLY
+      const nonFieldIntents = new Set([
+        'faq',
+        'service_detail',
+        'operating_hours',
+        'services_list',
+        'contact_info',
+        'greeting',
+        'cancellation',
+        'escalation',
+      ]);
+      if (
+        !updatedAnyField &&
+        !fieldValidationError &&
+        !requiredSkipBlocked &&
+        !sideInfo &&
+        pendingField &&
+        !looksLikeQuestionOrInfoInquiry(text) &&
+        !isExplicitCancellation(text) &&
+        !nonFieldIntents.has(interpretation.intent)
+      ) {
+        if (pendingField.required && isExplicitSkip(text)) {
+          requiredSkipBlocked = pendingField;
+          usedDeterministicFallback = true;
+        } else if (
+          !pendingField.required &&
+          (isExplicitSkip(text) ||
+            ((pendingField.type !== 'select' ||
+              !pendingField.options.some((o) => normalizeText(o) === 'no')) &&
+              isOptionalNegativeOrSkip(text)))
+        ) {
+          if (!askedOptional.includes(pendingField.key)) askedOptional.push(pendingField.key);
+          if (nextPendingAddressDetailKey === pendingField.key) {
+            nextPendingAddressDetailKey = null;
+          }
+          updatedAnyField = true;
+          usedDeterministicFallback = true;
+        } else if (pendingField.type === 'select' && pendingField.options.length > 0) {
+          const matchedOption = matchSelectOption(text, pendingField.options);
+          if (matchedOption) {
+            collected[pendingField.key] = matchedOption;
+            updatedFieldKeys.push(pendingField.key);
+            updatedAnyField = true;
+            usedDeterministicFallback = true;
+          } else if (text.length > 0) {
+            fieldValidationError = buildInvalidSelectMsg(pendingField.options, lang);
+            usedDeterministicFallback = true;
+          }
+        } else if (pendingField.type === 'phone') {
+          const phone = extractPhone(normalizeDigitsForMatching(text));
+          if (phone) {
+            collected[pendingField.key] = phone;
+            updatedFieldKeys.push(pendingField.key);
+            updatedAnyField = true;
+            usedDeterministicFallback = true;
+          } else if (/\d/.test(normalizeDigitsForMatching(text))) {
+            fieldValidationError = buildInvalidPhoneMsg(lang);
+            usedDeterministicFallback = true;
+          }
+        } else if (pendingField.type === 'date') {
+          const dateRes = validateAndNormalizeDateValue(text, lang, clockNow);
+          if (dateRes.ok) {
+            collected[pendingField.key] = dateRes.value;
+            updatedFieldKeys.push(pendingField.key);
+            updatedAnyField = true;
+            usedDeterministicFallback = true;
+          } else if (dateRes.errorMessage) {
+            fieldValidationError = dateRes.errorMessage;
+            guardBlocked = dateRes.errorType;
+            usedDeterministicFallback = true;
+          }
+        } else if (pendingField.type === 'time') {
+          const timeMatch = text.match(
+            /\b((?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*(?:am|pm)|(?:[01]?\d|2[0-3]):[0-5]\d)\b/i
+          );
+          if (timeMatch) {
+            collected[pendingField.key] = timeMatch[1].replace(/\s+/g, ' ').trim().toUpperCase();
+            updatedFieldKeys.push(pendingField.key);
+            updatedAnyField = true;
+            usedDeterministicFallback = true;
+          }
+        } else if (pendingField.type === 'address') {
+          if (nextPendingAddressDetailKey === pendingField.key && collected[pendingField.key]) {
+            const mergedAddr = mergeAddressWithDetail(collected[pendingField.key], text);
+            if (!hasHouseOrLandmarkDetail(mergedAddr)) {
+              fieldValidationError = getAddressDetailPrompt(collected[pendingField.key], pendingField, lang);
+              usedDeterministicFallback = true;
+            } else {
+              collected[pendingField.key] = mergedAddr;
+              nextPendingAddressDetailKey = null;
+              updatedFieldKeys.push(pendingField.key);
+              updatedAnyField = true;
+              usedDeterministicFallback = true;
+            }
+          } else if (
+            interpretation.intent !== 'unclear' &&
+            !interpretation.needs_clarification &&
+            !hasExplicitCorrectionCue(text) &&
+            text.length >= 2
+          ) {
+            collected[pendingField.key] = text;
+            updatedFieldKeys.push(pendingField.key);
+            updatedAnyField = true;
+            usedDeterministicFallback = true;
+            if (!hasHouseOrLandmarkDetail(text)) {
+              nextPendingAddressDetailKey = pendingField.key;
+            }
+          }
+        } else if (
+          interpretation.intent !== 'unclear' &&
+          !interpretation.needs_clarification &&
+          !hasExplicitCorrectionCue(text)
+        ) {
+          const normalizedValue =
+            pendingField.type === 'text' && /(?:^|_)name$/i.test(pendingField.key)
+              ? normalizePatientName(text)
+              : text;
+          if (normalizedValue.length >= 2) {
+            collected[pendingField.key] = normalizedValue;
+            updatedFieldKeys.push(pendingField.key);
+            updatedAnyField = true;
+            usedDeterministicFallback = true;
+          }
+        }
+      }
 
       if (requiredSkipBlocked) {
         return replyWith(
@@ -3094,14 +4133,14 @@ export function applySemanticInterpretation(
   }
 
   // 7. Affirmative follow-up to service_detail offer
-  const prevAssistantMsg = session.messages[session.messages.length - 1];
   if (
     (workingSession.state === 'idle' || workingSession.state === 'submitted') &&
     !options?.explicitRequestTypeId &&
     !options?.explicitAction &&
     prevAssistantMsg?.role === 'assistant' &&
     prevAssistantMsg.metadata?.intent === 'service_detail' &&
-    interpretation.intent === 'confirmation'
+    interpretation.intent === 'confirmation' &&
+    isExplicitNaturalConfirmation(text)
   ) {
     const { offerReqType, matchedServiceFieldKey, matchedServiceFieldValue } =
       findMatchingRequestTypeForServiceOffer(business, prevAssistantMsg.metadata.serviceName);
@@ -3110,13 +4149,22 @@ export function applySemanticInterpretation(
       const collected: Record<string, string> = {};
       if (matchedServiceFieldKey && matchedServiceFieldValue) {
         collected[matchedServiceFieldKey] = matchedServiceFieldValue;
+        updatedFieldKeys.push(matchedServiceFieldKey);
       }
       for (const upd of interpretation.field_updates) {
         const field = offerReqType.fields.find((f) => f.key === upd.field_key);
         if (!field || upd.skip_requested) continue;
-        const validated = validateAndNormalizeInterpretedField(field, upd.proposed_value, upd.evidence_text);
+        const validated = validateAndNormalizeInterpretedField(
+          field,
+          upd.proposed_value,
+          upd.evidence_text,
+          text,
+          lang,
+          clockNow
+        );
         if (validated.ok && !collected[field.key]) {
           collected[field.key] = validated.value;
+          updatedFieldKeys.push(field.key);
         }
       }
       const askedOptional: string[] = [];
@@ -3157,7 +4205,7 @@ export function applySemanticInterpretation(
     }
   }
 
-  // 8. Start a configured request workflow (with multi-field prefill)
+  // 8. Start a configured request workflow (with multi-field prefill + matched_service_id mapping)
   const targetReqId = options?.explicitRequestTypeId || interpretation.matched_request_type_id;
   const matchedReqType = targetReqId
     ? business.requestTypes.find((rt) => rt.id === targetReqId) || null
@@ -3172,15 +4220,21 @@ export function applySemanticInterpretation(
   ) {
     const collected: Record<string, string> = {};
     let nextPendingAddressDetailKey: string | null = null;
+    const rejectedFieldMessages = new Map<string, string>();
 
     for (const upd of interpretation.field_updates) {
       const field = matchedReqType.fields.find((f) => f.key === upd.field_key);
       if (!field || upd.skip_requested) continue;
 
       if (field.type === 'address') {
+        if (!isAddressUpdateGroundedInRaw(upd.proposed_value, upd.evidence_text, text)) {
+          guardBlocked = guardBlocked || 'ungrounded_field_update';
+          continue;
+        }
         const addrRaw = (upd.proposed_value || upd.evidence_text).trim();
         if (addrRaw.length >= 2) {
           collected[field.key] = addrRaw;
+          updatedFieldKeys.push(field.key);
           if (!hasHouseOrLandmarkDetail(addrRaw)) {
             nextPendingAddressDetailKey = field.key;
           }
@@ -3188,9 +4242,40 @@ export function applySemanticInterpretation(
         continue;
       }
 
-      const validated = validateAndNormalizeInterpretedField(field, upd.proposed_value, upd.evidence_text);
+      const validated = validateAndNormalizeInterpretedField(
+        field,
+        upd.proposed_value,
+        upd.evidence_text,
+        text,
+        lang,
+        clockNow
+      );
       if (validated.ok) {
         collected[field.key] = validated.value;
+        updatedFieldKeys.push(field.key);
+      } else {
+        if (validated.errorType === 'ungrounded') {
+          guardBlocked = guardBlocked || 'ungrounded_field_update';
+        } else if (
+          (validated.errorType === 'date_past' ||
+            validated.errorType === 'date_weekday_mismatch' ||
+            validated.errorType === 'date_invalid') &&
+          validated.errorMessage
+        ) {
+          rejectedFieldMessages.set(field.key, validated.errorMessage);
+          guardBlocked = validated.errorType;
+        } else if (validated.errorType === 'phone') {
+          rejectedFieldMessages.set(field.key, buildInvalidPhoneMsg(lang));
+        }
+      }
+    }
+
+    // Bug 2: map matched_service_id onto the configured service field even when field_updates omitted it
+    if (!interpretation.service_ambiguity.is_ambiguous && interpretation.matched_service_id) {
+      const srvMapping = resolveMatchedServiceField(matchedReqType, business, interpretation.matched_service_id);
+      if (srvMapping && !collected[srvMapping.field.key]) {
+        collected[srvMapping.field.key] = srvMapping.value;
+        updatedFieldKeys.push(srvMapping.field.key);
       }
     }
 
@@ -3218,8 +4303,12 @@ export function applySemanticInterpretation(
     const nextField = findNextPendingField(matchedReqType, collected, askedOptional, null);
     if (nextField) {
       if (!nextField.required) askedOptional.push(nextField.key);
+      const specificNotice = rejectedFieldMessages.get(nextField.key);
+      const promptPart = specificNotice
+        ? `${specificNotice} ${getFieldPrompt(nextField, lang)}`
+        : getFieldPrompt(nextField, lang);
       return replyWith(
-        `${buildStartRequestIntro(matchedReqType, lang)} ${getFieldPrompt(nextField, lang)}`,
+        `${buildStartRequestIntro(matchedReqType, lang)} ${promptPart}`,
         'collecting_fields',
         {
           activeRequestTypeId: matchedReqType.id,
@@ -3317,6 +4406,7 @@ export async function processCustomerMessageWithInterpreter(
     explicitAction?: 'confirm' | 'cancel';
     existingLinkedRequest?: ServiceRequestRecord | null;
     interpreter?: CustomerTurnInterpreter;
+    now?: Date;
   }
 ): Promise<EngineProcessResult> {
   // Explicit UI actions (Confirm/Cancel/Start Request button) run deterministically
@@ -3325,6 +4415,7 @@ export async function processCustomerMessageWithInterpreter(
       explicitRequestTypeId: options.explicitRequestTypeId,
       explicitAction: options.explicitAction,
       existingLinkedRequest: options.existingLinkedRequest,
+      now: options.now,
     });
   }
 
@@ -3335,6 +4426,7 @@ export async function processCustomerMessageWithInterpreter(
   if (!interpreterFn) {
     return processCustomerMessage(session, business, rawText, generateReqId, {
       existingLinkedRequest: options?.existingLinkedRequest,
+      now: options?.now,
     });
   }
 
@@ -3343,6 +4435,7 @@ export async function processCustomerMessageWithInterpreter(
     const interpretation = await interpreterFn(business, session, text);
     return applySemanticInterpretation(session, business, text, interpretation, generateReqId, {
       existingLinkedRequest: options?.existingLinkedRequest,
+      now: options?.now,
     });
   } catch (err) {
     // When Sarvam semantic interpretation fails, times out, or returns invalid output:

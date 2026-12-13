@@ -429,7 +429,8 @@ export function CustomerVoiceDeskView({
           submitUserSpeechOnPause: false,
           positiveSpeechThreshold: 0.6,
           negativeSpeechThreshold: 0.4,
-          redemptionMs: 700,
+          // Wait 1000ms of silence before finalizing a turn so natural inter-clause pauses are not split prematurely.
+          redemptionMs: 1000,
           preSpeechPadMs: 250,
           minSpeechMs: 250,
           getStream: async () => {

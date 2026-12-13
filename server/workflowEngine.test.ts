@@ -15,13 +15,16 @@ import {
   escalateConversationSession,
   extractPhone,
   formatPhoneDigitsForReadback,
+  getIndiaCalendarDate,
   hasHouseOrLandmarkDetail,
   mergeAddressWithDetail,
   normalizeDateAnswer,
   normalizePatientName,
   processCustomerMessage,
   processCustomerMessageWithInterpreter,
+  resolveRelativeDateToIso,
   syncFieldStates,
+  validateAndNormalizeDateValue,
 } from './workflowEngine.ts';
 
 function makeSession(language: SupportedLanguage): ConversationSession {
@@ -753,6 +756,7 @@ test('5. Direct pending date field normalizes relative dates (kal/कल/tomorro
   assert.equal(normalizeDateAnswer('30/11/2026'), '30/11/2026');
   assert.equal(normalizeDateAnswer('Wednesday'), 'Wednesday');
 
+  const fixedNovNow = new Date('2026-11-25T06:00:00.000Z');
   for (const [input, expected] of [
     ['kal', 'Tomorrow'],
     ['कल', 'Tomorrow'],
@@ -765,7 +769,7 @@ test('5. Direct pending date field normalizes relative dates (kal/कल/tomorro
     ['Wednesday', 'Wednesday'],
   ] as const) {
     const dateSession = makeSessionAtField('en', 'preferred_date', baseCollected);
-    const res = processCustomerMessage(dateSession, business, input, nextReqId);
+    const res = processCustomerMessage(dateSession, business, input, nextReqId, { now: fixedNovNow });
     assert.equal(res.session.collectedData.preferred_date, expected, `Pending date "${input}" should store "${expected}"`);
     assert.equal(res.session.pendingFieldKey, 'preferred_slot');
   }
@@ -2174,6 +2178,540 @@ test('Marathi conversation workflow with mocked semantic interpreter: greeting, 
   assert.match(
     res.session.messages[res.session.messages.length - 1]?.content || '',
     /यशस्वीरित्या नोंदवली गेली आहे/
+  );
+});
+
+test('Regression Bug 1: Correction during awaiting_confirmation overrides confirmation intent, blocks premature/duplicate submit, and clarifies empty corrections', () => {
+  const business = createSampleBusinessConfig();
+  const baseConfirmSession: ConversationSession = {
+    ...makeSession('en'),
+    state: 'awaiting_confirmation',
+    activeRequestTypeId: 'req_appointment',
+    collectedData: {
+      patient_name: 'Rohan Kulkarni',
+      mobile_number: '9876543211',
+      service_name: 'Teeth Cleaning & Polishing',
+      preferred_date: 'Tomorrow',
+      preferred_slot: 'Evening (4:30 PM - 8:00 PM)',
+    },
+    fieldStates: {
+      patient_name: 'confirmed',
+      mobile_number: 'confirmed',
+      service_name: 'confirmed',
+      preferred_date: 'confirmed',
+      preferred_slot: 'confirmed',
+    },
+  };
+
+  // 1a. Semantic interpreter mislabels a correction + "Everything else is right" as intent: 'confirmation' and is_correction: false
+  const corrRes = applySemanticInterpretation(
+    baseConfirmSession,
+    business,
+    'Actually, please correct my mobile number. The correct number is 9876543210. Everything else is right.',
+    makeInterpretation({
+      intent: 'confirmation',
+      detected_language: 'en',
+      field_updates: [
+        {
+          field_key: 'mobile_number',
+          proposed_value: '9876543210',
+          evidence_text: '9876543210',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(corrRes.createdOrUpdatedRequest, null);
+  assert.equal(corrRes.session.state, 'awaiting_confirmation');
+  assert.equal(corrRes.session.collectedData.mobile_number, '9876543210');
+  assert.equal(corrRes.session.fieldStates?.mobile_number, 'validated');
+  assert.match(
+    corrRes.session.messages[corrRes.session.messages.length - 1]?.content || '',
+    /9 8 7 6 5 4 3 2 1 0/
+  );
+
+  // 1b. "Everything else is right." alone must NOT submit even if LLM returns intent: 'confirmation'
+  const nonConfirm = applySemanticInterpretation(
+    corrRes.session,
+    business,
+    'Everything else is right.',
+    makeInterpretation({ intent: 'confirmation', detected_language: 'en' }),
+    nextReqId
+  );
+  assert.equal(nonConfirm.createdOrUpdatedRequest, null);
+  assert.equal(nonConfirm.session.state, 'awaiting_confirmation');
+
+  // 1c. Correction cue with no usable field_updates asks clarification and preserves draft
+  const emptyCorr = applySemanticInterpretation(
+    corrRes.session,
+    business,
+    'Please change my mobile number',
+    makeInterpretation({ intent: 'confirmation', detected_language: 'en', field_updates: [] }),
+    nextReqId
+  );
+  assert.equal(emptyCorr.createdOrUpdatedRequest, null);
+  assert.equal(emptyCorr.session.state, 'awaiting_confirmation');
+  assert.equal(
+    emptyCorr.session.messages[emptyCorr.session.messages.length - 1]?.metadata?.intent,
+    'clarification_needed'
+  );
+
+  // 1d. FAQ during awaiting_confirmation answers FAQ without submitting even if LLM says confirmation
+  const faqDuringConfirm = applySemanticInterpretation(
+    corrRes.session,
+    business,
+    'By the way, is parking available?',
+    makeInterpretation({ intent: 'faq', matched_faq_id: 'faq_parking' }),
+    nextReqId
+  );
+  assert.equal(faqDuringConfirm.createdOrUpdatedRequest, null);
+  assert.equal(faqDuringConfirm.session.state, 'awaiting_confirmation');
+  assert.match(
+    faqDuringConfirm.session.messages[faqDuringConfirm.session.messages.length - 1]?.content || '',
+    /parking/i
+  );
+
+  // 1e. Separate explicit confirmation submits once with corrected phone, and re-confirming submitted state cannot duplicate
+  const submitted = applySemanticInterpretation(
+    corrRes.session,
+    business,
+    'Yes, please submit the request',
+    makeInterpretation({ intent: 'confirmation', detected_language: 'en' }),
+    nextReqId
+  );
+  assert.equal(submitted.session.state, 'submitted');
+  assert.ok(submitted.createdOrUpdatedRequest);
+  assert.equal(submitted.createdOrUpdatedRequest.customerPhone, '9876543210');
+
+  const dupGuard = applySemanticInterpretation(
+    submitted.session,
+    business,
+    'Yes, confirm again',
+    makeInterpretation({ intent: 'confirmation', detected_language: 'en' }),
+    nextReqId,
+    { existingLinkedRequest: submitted.createdOrUpdatedRequest }
+  );
+  assert.equal(dupGuard.createdOrUpdatedRequest, null);
+  assert.equal(dupGuard.session.state, 'submitted');
+
+  // 1f. Deterministic path also applies correction instead of submitting on "Actually, please correct my mobile number..."
+  const detCorr = processCustomerMessage(
+    baseConfirmSession,
+    business,
+    'Actually, please correct my mobile number. The correct number is 9876543210. Everything else is right.',
+    nextReqId
+  );
+  assert.equal(detCorr.createdOrUpdatedRequest, null);
+  assert.equal(detCorr.session.state, 'awaiting_confirmation');
+  assert.equal(detCorr.session.collectedData.mobile_number, '9876543210');
+});
+
+test('Regression Bug 2: matched_service_id maps to configured service field dynamically (including non-dental business) while preserving ambiguity and validated fields', () => {
+  const dentalBiz = createSampleBusinessConfig();
+
+  // 2a. matched_service_id populates service_name even when field_updates omits service_name
+  const started = applySemanticInterpretation(
+    makeSession('en'),
+    dentalBiz,
+    'I want to book teeth cleaning for Rohan Kulkarni 9876543210',
+    makeInterpretation({
+      intent: 'request_creation',
+      matched_request_type_id: 'req_appointment',
+      matched_service_id: 'srv_scaling',
+      field_updates: [
+        { field_key: 'patient_name', proposed_value: 'Rohan Kulkarni', evidence_text: 'Rohan Kulkarni', is_correction: false, skip_requested: false },
+        { field_key: 'mobile_number', proposed_value: '9876543210', evidence_text: '9876543210', is_correction: false, skip_requested: false },
+      ],
+    }),
+    nextReqId
+  );
+  assert.equal(started.session.state, 'collecting_fields');
+  assert.equal(started.session.collectedData.service_name, 'Teeth Cleaning & Polishing');
+  assert.equal(started.session.fieldStates?.service_name, 'validated');
+  assert.equal(started.session.pendingFieldKey, 'preferred_date');
+
+  // 2b. Service ambiguity asks for clarification instead of guessing
+  const ambiguous = applySemanticInterpretation(
+    makeSession('en'),
+    dentalBiz,
+    'I want to book checkup or root canal',
+    makeInterpretation({
+      intent: 'clarification_needed',
+      service_ambiguity: {
+        is_ambiguous: true,
+        candidate_service_ids: ['srv_consultation', 'srv_root_canal'],
+      },
+      needs_clarification: true,
+    }),
+    nextReqId
+  );
+  assert.equal(ambiguous.session.collectedData.service_name, undefined);
+  assert.deepEqual(
+    ambiguous.session.messages[ambiguous.session.messages.length - 1]?.metadata?.candidateServices,
+    ['General Dental Consultation', 'Root Canal Assessment']
+  );
+
+  // 2c. Completely different non-dental business configuration works dynamically
+  const acBusiness: BusinessConfig = {
+    id: 'biz_coolbreeze',
+    name: 'CoolBreeze AC Care',
+    category: 'Home Appliance Service',
+    tagline: 'Split & window AC repair',
+    description: 'Home AC servicing and gas refilling.',
+    address: 'Baner, Pune',
+    phone: '+91 98220 11223',
+    supportedLanguages: ['en'],
+    operatingHours: [{ day: 'Monday', open: '09:00', close: '20:00', closed: false }],
+    services: [
+      {
+        id: 'srv_ac_wash',
+        name: 'Foam Jet AC Service',
+        description: 'Deep foam jet indoor and outdoor coil wash.',
+        duration: '45 mins',
+        price: 'Rs. 599',
+        keywords: ['foam', 'wash', 'service'],
+      },
+      {
+        id: 'srv_ac_gas',
+        name: 'AC Gas Refill',
+        description: 'Complete refrigerant top-up and leak check.',
+        duration: '60 mins',
+        price: 'Rs. 2,200',
+        keywords: ['gas', 'refill', 'cooling'],
+      },
+    ],
+    faqs: [],
+    requestTypes: [
+      {
+        id: 'req_ac_booking',
+        name: 'Technician Visit',
+        description: 'Schedule an AC technician visit.',
+        keywords: ['technician', 'ac', 'repair', 'book'],
+        confirmationLabel: 'Technician Visit',
+        fields: [
+          {
+            key: 'customer_name',
+            label: 'Customer Name',
+            type: 'text',
+            required: true,
+            placeholder: 'Full name',
+            options: [],
+            promptEn: 'Please tell me your name.',
+            promptHi: '',
+            promptHinglish: '',
+          },
+          {
+            key: 'chosen_service',
+            label: 'AC Service Needed',
+            type: 'select',
+            required: true,
+            placeholder: 'Select service',
+            options: ['Foam Jet AC Service', 'AC Gas Refill'],
+            promptEn: 'Which AC service do you need?',
+            promptHi: '',
+            promptHinglish: '',
+          },
+        ],
+      },
+    ],
+    escalationRules: {
+      allowCustomerEscalation: true,
+      triggerKeywords: ['human', 'manager'],
+      autoEscalateUrgentKeywords: ['spark', 'fire'],
+      escalateAfterHours: false,
+      callbackSlaText: 'Within 30 minutes',
+      escalationMessageEn: 'Team notified.',
+      escalationMessageHi: '',
+      escalationMessageHinglish: '',
+    },
+    updatedAt: new Date().toISOString(),
+  };
+
+  const acRes = applySemanticInterpretation(
+    makeSession('en'),
+    acBusiness,
+    'Book AC gas refill',
+    makeInterpretation({
+      intent: 'request_creation',
+      matched_request_type_id: 'req_ac_booking',
+      matched_service_id: 'srv_ac_gas',
+      field_updates: [],
+    }),
+    nextReqId
+  );
+  assert.equal(acRes.session.activeRequestTypeId, 'req_ac_booking');
+  assert.equal(acRes.session.collectedData.chosen_service, 'AC Gas Refill');
+  assert.equal(acRes.session.pendingFieldKey, 'customer_name');
+});
+
+test('Regression Bug 3: Pending select field deterministic fallback handles spoken ASR variants (including Marathi) and rejects invalid options without consuming FAQs', () => {
+  const business = createSampleBusinessConfig();
+  const baseSlotSession = makeSessionAtField('en', 'preferred_slot', {
+    patient_name: 'Rohan Kulkarni',
+    mobile_number: '9876543210',
+    service_name: 'Teeth Cleaning & Polishing',
+    preferred_date: 'Tomorrow',
+  });
+
+  // Spoken/ASR variants when interpreter returns empty field_updates
+  for (const [utterance, lang] of [
+    ['Evening.', 'en'],
+    ['in the evening', 'en'],
+    ['Shaam', 'hinglish'],
+    ['संध्याकाळी', 'mr'],
+  ] as const) {
+    const res = applySemanticInterpretation(
+      { ...baseSlotSession, language: lang },
+      business,
+      utterance,
+      makeInterpretation({ intent: 'provide_fields', detected_language: lang, field_updates: [] }),
+      nextReqId
+    );
+    assert.equal(
+      res.session.collectedData.preferred_slot,
+      'Evening (4:30 PM - 8:00 PM)',
+      `Pending preferred_slot "${utterance}" should normalize cleanly`
+    );
+    assert.equal(res.session.pendingFieldKey, 'symptoms_notes');
+  }
+
+  // Pending first_visit Yes/No variants
+  const baseFirstVisitSession = makeSessionAtField(
+    'en',
+    'first_visit',
+    {
+      patient_name: 'Rohan Kulkarni',
+      mobile_number: '9876543210',
+      service_name: 'Teeth Cleaning & Polishing',
+      preferred_date: 'Tomorrow',
+      preferred_slot: 'Evening (4:30 PM - 8:00 PM)',
+    },
+    ['symptoms_notes']
+  );
+
+  for (const [utterance, expected] of [
+    ['No.', 'No'],
+    ['Yes.', 'Yes'],
+  ] as const) {
+    const res = applySemanticInterpretation(
+      baseFirstVisitSession,
+      business,
+      utterance,
+      makeInterpretation({ intent: 'provide_fields', detected_language: 'en', field_updates: [] }),
+      nextReqId
+    );
+    assert.equal(res.session.collectedData.first_visit, expected);
+    assert.equal(res.session.state, 'awaiting_confirmation');
+  }
+
+  // Invalid select option gives helpful option error
+  const invalidSlot = applySemanticInterpretation(
+    baseSlotSession,
+    business,
+    'Midnight',
+    makeInterpretation({ intent: 'provide_fields', detected_language: 'en', field_updates: [] }),
+    nextReqId
+  );
+  assert.equal(invalidSlot.session.collectedData.preferred_slot, undefined);
+  assert.equal(invalidSlot.session.pendingFieldKey, 'preferred_slot');
+  assert.match(
+    invalidSlot.session.messages[invalidSlot.session.messages.length - 1]?.content || '',
+    /available options/i
+  );
+
+  // Side FAQ is NOT consumed as a pending select answer
+  const faqSlot = applySemanticInterpretation(
+    baseSlotSession,
+    business,
+    'Is parking available?',
+    makeInterpretation({ intent: 'faq', matched_faq_id: 'faq_parking' }),
+    nextReqId
+  );
+  assert.equal(faqSlot.session.collectedData.preferred_slot, undefined);
+  assert.equal(faqSlot.session.pendingFieldKey, 'preferred_slot');
+  assert.match(
+    faqSlot.session.messages[faqSlot.session.messages.length - 1]?.content || '',
+    /parking/i
+  );
+});
+
+test('Regression Bug 4: Grounding guards reject LLM-hallucinated optional/other fields not present in utterance', () => {
+  const business = createSampleBusinessConfig();
+  const fixedNow = new Date('2026-12-13T06:00:00.000Z');
+
+  // Exact scenario: LLM hallucinates first_visit: "No" with evidence_text: "No" on "My name is Rohan Kulkarni..."
+  const res = applySemanticInterpretation(
+    makeSession('en'),
+    business,
+    'My name is Rohan Kulkarni, mobile 9876543210, appointment for Teeth Cleaning tomorrow evening',
+    makeInterpretation({
+      intent: 'request_creation',
+      matched_request_type_id: 'req_appointment',
+      matched_service_id: 'srv_scaling',
+      field_updates: [
+        { field_key: 'patient_name', proposed_value: 'Rohan Kulkarni', evidence_text: 'Rohan Kulkarni', is_correction: false, skip_requested: false },
+        { field_key: 'mobile_number', proposed_value: '9876543210', evidence_text: '9876543210', is_correction: false, skip_requested: false },
+        { field_key: 'service_name', proposed_value: 'Teeth Cleaning & Polishing', evidence_text: 'Teeth Cleaning', is_correction: false, skip_requested: false },
+        { field_key: 'preferred_date', proposed_value: 'Tomorrow', evidence_text: 'tomorrow', is_correction: false, skip_requested: false },
+        { field_key: 'preferred_slot', proposed_value: 'Evening (4:30 PM - 8:00 PM)', evidence_text: 'evening', is_correction: false, skip_requested: false },
+        { field_key: 'first_visit', proposed_value: 'No', evidence_text: 'No', is_correction: false, skip_requested: false },
+      ],
+    }),
+    nextReqId,
+    { now: fixedNow }
+  );
+
+  assert.equal(res.session.collectedData.patient_name, 'Rohan Kulkarni');
+  assert.equal(res.session.collectedData.mobile_number, '9876543210');
+  assert.equal(res.session.collectedData.service_name, 'Teeth Cleaning & Polishing');
+  assert.equal(res.session.collectedData.preferred_date, 'Tomorrow');
+  assert.equal(res.session.collectedData.preferred_slot, 'Evening (4:30 PM - 8:00 PM)');
+  // Hallucinated optional field MUST be rejected
+  assert.equal(res.session.collectedData.first_visit, undefined);
+  assert.equal(res.session.fieldStates?.first_visit, 'missing');
+  assert.equal(res.session.pendingFieldKey, 'symptoms_notes');
+
+  // Ungrounded phone number not in rawText is also rejected
+  const ungroundedPhone = applySemanticInterpretation(
+    makeSessionAtField('en', 'mobile_number', { patient_name: 'Rohan Kulkarni' }),
+    business,
+    'Wait a second please',
+    makeInterpretation({
+      intent: 'provide_fields',
+      field_updates: [
+        {
+          field_key: 'mobile_number',
+          proposed_value: '9999999999',
+          evidence_text: '9999999999',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId,
+    { now: fixedNow }
+  );
+  assert.equal(ungroundedPhone.session.collectedData.mobile_number, undefined);
+});
+
+test('Regression Bug 5: IST calendar date validation rejects past dates, invalid dates, and weekday mismatches, and resolves month/year rollovers', () => {
+  const business = createSampleBusinessConfig();
+  const dec13Now = new Date('2026-12-13T06:00:00.000Z'); // 2026-12-13 IST (Sunday)
+  assert.equal(getIndiaCalendarDate(dec13Now).iso, '2026-12-13');
+
+  // Month/year rollover checks
+  assert.equal(resolveRelativeDateToIso('Tomorrow', new Date('2026-12-31T06:00:00.000Z')), '2027-01-01');
+  assert.equal(resolveRelativeDateToIso('Tomorrow', new Date('2026-02-28T06:00:00.000Z')), '2026-03-01');
+  assert.equal(validateAndNormalizeDateValue('Tomorrow', 'en', new Date('2026-12-31T06:00:00.000Z')).ok, true);
+
+  const dateSession = makeSessionAtField('en', 'preferred_date', {
+    patient_name: 'Rohan Kulkarni',
+    mobile_number: '9876543210',
+    service_name: 'Teeth Cleaning & Polishing',
+  });
+
+  // Past date rejected on semantic path
+  const pastRes = applySemanticInterpretation(
+    dateSession,
+    business,
+    'Friday, 11 December 2026',
+    makeInterpretation({
+      intent: 'provide_fields',
+      field_updates: [
+        {
+          field_key: 'preferred_date',
+          proposed_value: 'Friday, 11 December 2026',
+          evidence_text: 'Friday, 11 December 2026',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId,
+    { now: dec13Now }
+  );
+  assert.equal(pastRes.session.collectedData.preferred_date, undefined);
+  assert.equal(pastRes.session.pendingFieldKey, 'preferred_date');
+  assert.match(
+    pastRes.session.messages[pastRes.session.messages.length - 1]?.content || '',
+    /already passed|future date/i
+  );
+
+  // Impossible calendar date rejected
+  const invalidCalRes = processCustomerMessage(dateSession, business, '31 February 2027', nextReqId, { now: dec13Now });
+  assert.equal(invalidCalRes.session.collectedData.preferred_date, undefined);
+  assert.match(
+    invalidCalRes.session.messages[invalidCalRes.session.messages.length - 1]?.content || '',
+    /calendar date does not appear to be valid/i
+  );
+
+  // Weekday mismatch rejected with correct weekday hint (Dec 18, 2026 is Friday, not Wednesday)
+  const mismatchRes = applySemanticInterpretation(
+    dateSession,
+    business,
+    'Wednesday, 18 December 2026',
+    makeInterpretation({
+      intent: 'provide_fields',
+      field_updates: [
+        {
+          field_key: 'preferred_date',
+          proposed_value: 'Wednesday, 18 December 2026',
+          evidence_text: 'Wednesday, 18 December 2026',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId,
+    { now: dec13Now }
+  );
+  assert.equal(mismatchRes.session.collectedData.preferred_date, undefined);
+  assert.match(
+    mismatchRes.session.messages[mismatchRes.session.messages.length - 1]?.content || '',
+    /Friday/i
+  );
+
+  // Valid future date accepted
+  const validFuture = applySemanticInterpretation(
+    dateSession,
+    business,
+    '18 December 2026',
+    makeInterpretation({
+      intent: 'provide_fields',
+      field_updates: [
+        {
+          field_key: 'preferred_date',
+          proposed_value: '18 December 2026',
+          evidence_text: '18 December 2026',
+          is_correction: false,
+          skip_requested: false,
+        },
+      ],
+    }),
+    nextReqId,
+    { now: dec13Now }
+  );
+  assert.equal(validFuture.session.collectedData.preferred_date, '18 December 2026');
+  assert.equal(validFuture.session.pendingFieldKey, 'preferred_slot');
+
+  // Marathi past date returns Marathi error
+  const mrPast = processCustomerMessage(
+    makeSessionAtField('mr', 'preferred_date', {
+      patient_name: 'स्नेहा जोशी',
+      mobile_number: '9876543210',
+      service_name: 'Teeth Cleaning & Polishing',
+    }),
+    business,
+    '11 December 2026',
+    nextReqId,
+    { now: dec13Now }
+  );
+  assert.equal(mrPast.session.collectedData.preferred_date, undefined);
+  assert.match(
+    mrPast.session.messages[mrPast.session.messages.length - 1]?.content || '',
+    /निघून गेली आहे/
   );
 });
 

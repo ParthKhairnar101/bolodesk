@@ -948,3 +948,139 @@ test('API semantic interpreter: invokes Sarvam 105B when configured, preserves m
   }
 });
 
+test('API regression: correction overrides confirmation, ungrounded optional fields are rejected, matched_service_id maps, and pending slot fallback persists cleanly', async () => {
+  await apiJson('/api/business/reset-sample', { method: 'POST' });
+  const realFetch = globalThis.fetch;
+  const prevSarvamKey = process.env.SARVAM_API_KEY;
+  process.env.SARVAM_API_KEY = 'mock_sarvam_regression_key';
+
+  let nextSarvamReply: SemanticInterpretation = makeApiInterpretation();
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === SARVAM_CHAT_COMPLETIONS_ENDPOINT) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify(nextSarvamReply) } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return realFetch(input as RequestInfo | URL, init);
+  }) as typeof fetch;
+
+  try {
+    const conv = await apiJson<{ session: ConversationSession }>('/api/desk/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ language: 'en' }),
+    });
+    assert.equal(conv.status, 201);
+    const convId = conv.data.session.id;
+
+    // 1. Start booking with matched_service_id (omitting service_name from field_updates) + hallucinated first_visit: No
+    nextSarvamReply = makeApiInterpretation({
+      intent: 'request_creation',
+      detected_language: 'en',
+      matched_request_type_id: 'req_appointment',
+      matched_service_id: 'srv_scaling',
+      field_updates: [
+        { field_key: 'patient_name', proposed_value: 'Rohan Kulkarni', evidence_text: 'Rohan Kulkarni', is_correction: false, skip_requested: false },
+        { field_key: 'mobile_number', proposed_value: '9876543211', evidence_text: '9876543211', is_correction: false, skip_requested: false },
+        { field_key: 'preferred_date', proposed_value: 'Tomorrow', evidence_text: 'tomorrow', is_correction: false, skip_requested: false },
+        { field_key: 'first_visit', proposed_value: 'No', evidence_text: 'No', is_correction: false, skip_requested: false },
+      ],
+    });
+    const turn1 = await apiJson<{ session: ConversationSession; request: ServiceRequestRecord | null }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          message: 'My name is Rohan Kulkarni, mobile 9876543211, appointment for Teeth Cleaning tomorrow',
+        }),
+      }
+    );
+    assert.equal(turn1.status, 200);
+    assert.equal(turn1.data.session.collectedData.service_name, 'Teeth Cleaning & Polishing');
+    assert.equal(turn1.data.session.collectedData.first_visit, undefined);
+    assert.equal(turn1.data.session.pendingFieldKey, 'preferred_slot');
+
+    // 2. Pending slot with empty field_updates uses deterministic fallback on "Evening."
+    nextSarvamReply = makeApiInterpretation({
+      intent: 'provide_fields',
+      detected_language: 'en',
+      field_updates: [],
+    });
+    const turn2 = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'Evening.' }),
+      }
+    );
+    assert.equal(turn2.status, 200);
+    assert.equal(turn2.data.session.collectedData.preferred_slot, 'Evening (4:30 PM - 8:00 PM)');
+    assert.equal(turn2.data.session.pendingFieldKey, 'symptoms_notes');
+
+    // 3. Skip optional fields to reach awaiting_confirmation
+    const turn3 = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${convId}/message`,
+      { method: 'POST', body: JSON.stringify({ message: 'Skip.' }) }
+    );
+    assert.equal(turn3.data.session.pendingFieldKey, 'first_visit');
+
+    const turn4 = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${convId}/message`,
+      { method: 'POST', body: JSON.stringify({ message: 'Skip.' }) }
+    );
+    assert.equal(turn4.data.session.state, 'awaiting_confirmation');
+
+    // 4. Correction + "Everything else is right" mislabeled as intent: 'confirmation' MUST update phone and NOT submit
+    nextSarvamReply = makeApiInterpretation({
+      intent: 'confirmation',
+      detected_language: 'en',
+      field_updates: [
+        { field_key: 'mobile_number', proposed_value: '9876543210', evidence_text: '9876543210', is_correction: false, skip_requested: false },
+      ],
+    });
+    const turn5 = await apiJson<{ session: ConversationSession; request: ServiceRequestRecord | null }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          message: 'Actually, please correct my mobile number. The correct number is 9876543210. Everything else is right.',
+        }),
+      }
+    );
+    assert.equal(turn5.status, 200);
+    assert.equal(turn5.data.request, null);
+    assert.equal(turn5.data.session.state, 'awaiting_confirmation');
+    assert.equal(turn5.data.session.collectedData.mobile_number, '9876543210');
+
+    // 5. Explicit natural confirmation on next turn submits corrected data cleanly without hallucinated fields
+    nextSarvamReply = makeApiInterpretation({
+      intent: 'confirmation',
+      detected_language: 'en',
+    });
+    const turn6 = await apiJson<{ session: ConversationSession; request: ServiceRequestRecord | null }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: 'Yes, please submit it' }),
+      }
+    );
+    assert.equal(turn6.status, 200);
+    assert.equal(turn6.data.session.state, 'submitted');
+    assert.ok(turn6.data.request);
+    assert.equal(turn6.data.request.customerPhone, '9876543210');
+    assert.equal(turn6.data.request.fields.first_visit, undefined);
+    assert.equal(turn6.data.request.fields.service_name, 'Teeth Cleaning & Polishing');
+  } finally {
+    globalThis.fetch = realFetch;
+    if (prevSarvamKey !== undefined) {
+      process.env.SARVAM_API_KEY = prevSarvamKey;
+    } else {
+      delete process.env.SARVAM_API_KEY;
+    }
+    await apiJson('/api/business/reset-sample', { method: 'POST' });
+  }
+});
+
