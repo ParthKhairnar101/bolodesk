@@ -8,6 +8,7 @@ import type {
 import {
   AutoplayBlockedError,
   createLiveConversationController,
+  resolveVadLanguageHint,
   type CreateVadHandlers,
   type LiveConversationSnapshot,
   type VadControllerInstance,
@@ -220,7 +221,7 @@ test('Live conversation plays greeting once, pauses VAD during STT/thinking/TTS,
     'vad_created',
     'vad_start',
     'vad_pause',
-    'transcribe:hinglish',
+    'transcribe:en',
     'send:I want to book an appointment',
     'session_update:collecting_fields',
     'play_start:msg_a2',
@@ -524,6 +525,234 @@ test('Duplicate onSpeechEnd suppression and session change / unmount cleanup pre
   assert.equal(sendCount, 0);
   assert.equal(releasedMic, true);
   assert.equal(controller.getSnapshot().status, 'idle');
+
+  await controller.destroy();
+});
+
+test('resolveVadLanguageHint honors explicit en, hi, hinglish, and mr selections with clean fallback', () => {
+  assert.equal(resolveVadLanguageHint('en', ['en', 'hi', 'hinglish', 'mr']), 'en');
+  assert.equal(resolveVadLanguageHint('hi', ['en', 'hi', 'hinglish', 'mr']), 'hi');
+  assert.equal(resolveVadLanguageHint('hinglish', ['en', 'hi', 'hinglish', 'mr']), 'hinglish');
+  assert.equal(resolveVadLanguageHint('mr', ['en', 'hi', 'hinglish', 'mr']), 'mr');
+  assert.equal(resolveVadLanguageHint('mr', ['en', 'hi']), 'en');
+});
+
+test('Immediate live language switch pauses VAD, switches language, plays acknowledgement, resumes VAD, and updates STT hint', async () => {
+  const events: string[] = [];
+  let vadHandlers!: CreateVadHandlers;
+  let vadRunning = false;
+
+  const business = makeBusiness();
+  let currentSession = makeSession({ language: 'en' });
+
+  const controller = createLiveConversationController<{ id: string }>({
+    playedMessageIds: new Set(['msg_greet_1']),
+    greetingHandledSessions: new Set([currentSession.id]),
+    requestMicrophone: async () => ({ id: 'mic_1' }),
+    createVad: async (handlers) => {
+      vadHandlers = handlers;
+      return {
+        start: async () => {
+          vadRunning = true;
+          events.push('vad_start');
+        },
+        pause: async () => {
+          if (vadRunning) {
+            vadRunning = false;
+            events.push('vad_pause');
+          }
+        },
+        destroy: async () => {
+          vadRunning = false;
+        },
+      };
+    },
+    transcribeAudio: async (_blob, hint) => {
+      events.push(`transcribe:${hint}`);
+      return {
+        transcript: 'मला अपॉइंटमेंट हवी आहे',
+        detectedLanguage: 'mr',
+        sarvamLanguageCode: 'mr-IN',
+        durationSeconds: 0.8,
+        modeUsed: 'transcribe',
+      };
+    },
+    sendMessage: async (_id, text) => {
+      events.push(`send:${text}`);
+      const nextSession = makeSession({
+        ...currentSession,
+        language: 'mr',
+        messages: [
+          ...currentSession.messages,
+          { id: 'msg_u1', role: 'customer', content: text, language: 'mr', timestamp: '2026-01-01T00:00:05.000Z' },
+          { id: 'msg_a3', role: 'assistant', content: 'नक्की, नाव सांगा.', language: 'mr', timestamp: '2026-01-01T00:00:06.000Z' },
+        ],
+      });
+      return { session: nextSession, request: null };
+    },
+    switchLanguage: async (_id, lang) => {
+      assert.equal(vadRunning, false, 'VAD must be paused during language switch');
+      events.push(`switch:${lang}`);
+      const nextSession = makeSession({
+        ...currentSession,
+        language: lang,
+        messages: [
+          ...currentSession.messages,
+          {
+            id: `msg_sw_${lang}`,
+            role: 'assistant',
+            content: 'ठीक आहे, आता आपण मराठीत बोलूया.',
+            language: lang,
+            timestamp: '2026-01-01T00:00:02.000Z',
+          },
+        ],
+      });
+      return { session: nextSession };
+    },
+    playMessage: async (msg) => {
+      assert.equal(vadRunning, false, 'VAD must stay paused during switch acknowledgement playback');
+      events.push(`play:${msg.id}:${msg.language}`);
+    },
+    onStateChange: () => {},
+    onSessionUpdate: (s) => {
+      currentSession = s;
+    },
+  });
+
+  await controller.start(currentSession, business);
+  assert.equal(controller.getSnapshot().status, 'listening');
+
+  await controller.requestLanguageSwitch('mr');
+  assert.equal(currentSession.language, 'mr');
+  assert.equal(controller.getSnapshot().status, 'listening');
+  assert.equal(vadRunning, true);
+
+  // Next speech turn passes 'mr' hint cleanly
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.8));
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.deepEqual(events, [
+    'vad_start',
+    'vad_pause',
+    'switch:mr',
+    'play:msg_sw_mr:mr',
+    'vad_start',
+    'vad_pause',
+    'transcribe:mr',
+    'send:मला अपॉइंटमेंट हवी आहे',
+    'play:msg_a3:mr',
+    'vad_start',
+  ]);
+
+  await controller.destroy();
+});
+
+test('Queued mid-turn and chained language switches settle safely without letting older turn overwrite target language', async () => {
+  const events: string[] = [];
+  let vadHandlers!: CreateVadHandlers;
+  let resolveTranscribe!: () => void;
+
+  const business = makeBusiness();
+  let currentSession = makeSession({ language: 'en' });
+
+  const controller = createLiveConversationController<{ id: string }>({
+    playedMessageIds: new Set(['msg_greet_1']),
+    greetingHandledSessions: new Set([currentSession.id]),
+    requestMicrophone: async () => ({ id: 'mic_2' }),
+    createVad: async (handlers) => {
+      vadHandlers = handlers;
+      return {
+        start: async () => {
+          events.push('vad_start');
+        },
+        pause: async () => {
+          events.push('vad_pause');
+        },
+        destroy: async () => {},
+      };
+    },
+    transcribeAudio: async (_blob, hint) => {
+      events.push(`transcribe_start:${hint}`);
+      await new Promise<void>((r) => {
+        resolveTranscribe = r;
+      });
+      return {
+        transcript: 'Hello there',
+        detectedLanguage: 'en',
+        sarvamLanguageCode: 'en-IN',
+        durationSeconds: 0.7,
+        modeUsed: 'transcribe',
+      };
+    },
+    sendMessage: async (_id, text) => {
+      events.push(`send:${text}`);
+      // Older response arrives with language 'en'
+      const nextSession = makeSession({
+        ...currentSession,
+        language: 'en',
+        messages: [
+          ...currentSession.messages,
+          { id: 'msg_u_old', role: 'customer', content: text, language: 'en', timestamp: '2026-01-01T00:00:05.000Z' },
+          { id: 'msg_a_old', role: 'assistant', content: 'Old English reply', language: 'en', timestamp: '2026-01-01T00:00:06.000Z' },
+        ],
+      });
+      return { session: nextSession, request: null };
+    },
+    switchLanguage: async (_id, lang) => {
+      events.push(`switch:${lang}`);
+      const nextSession = makeSession({
+        ...currentSession,
+        language: lang,
+        messages: [
+          ...currentSession.messages,
+          {
+            id: `msg_sw_${lang}`,
+            role: 'assistant',
+            content: `Switched to ${lang}`,
+            language: lang,
+            timestamp: '2026-01-01T00:00:08.000Z',
+          },
+        ],
+      });
+      return { session: nextSession };
+    },
+    playMessage: async (msg) => {
+      events.push(`play:${msg.id}`);
+    },
+    onStateChange: () => {},
+    onSessionUpdate: (s) => {
+      currentSession = s;
+    },
+  });
+
+  await controller.start(currentSession, business);
+  vadHandlers.onSpeechEnd(makeSpeechAudio(0.7));
+  await new Promise((r) => setTimeout(r, 10));
+
+  // While transcribing in flight, tap Hindi then rapidly tap Marathi before turn resolves
+  await controller.requestLanguageSwitch('hi');
+  assert.equal(controller.getSnapshot().pendingLanguageSwitch, 'hi');
+  await controller.requestLanguageSwitch('mr');
+  assert.equal(controller.getSnapshot().pendingLanguageSwitch, 'mr');
+
+  // Resolve active turn
+  resolveTranscribe();
+  await new Promise((r) => setTimeout(r, 35));
+
+  assert.equal(currentSession.language, 'mr');
+  assert.equal(controller.getSnapshot().pendingLanguageSwitch, null);
+  assert.equal(controller.getSnapshot().status, 'listening');
+  // Older English reply playback was skipped because switch to Marathi was queued, and latest switch ('mr') won
+  assert.deepEqual(events, [
+    'vad_start',
+    'vad_pause',
+    'transcribe_start:en',
+    'send:Hello there',
+    'vad_pause',
+    'switch:mr',
+    'play:msg_sw_mr',
+    'vad_start',
+  ]);
 
   await controller.destroy();
 });

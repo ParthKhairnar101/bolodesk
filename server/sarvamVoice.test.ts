@@ -154,3 +154,60 @@ test('transcribeWithSarvam sends mr-IN for Marathi hint and preserves Marathi wi
     }
   }
 });
+
+test('transcribeWithSarvam honors explicit en/hi hints and preserves English when Sarvam returns hi-IN for Latin speech', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.SARVAM_API_KEY;
+
+  const capturedFormEntries: Array<Record<string, string>> = [];
+  process.env.SARVAM_API_KEY = 'test_sarvam_key_mock';
+
+  let callIndex = 0;
+  const mockResponses = [
+    {
+      transcript: 'I would like to book an appointment for Friday',
+      language_code: 'hi-IN',
+    },
+    {
+      transcript: 'नमस्ते मुझे कल की अपॉइंटमेंट चाहिए',
+      language_code: 'hi-IN',
+    },
+  ];
+
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const fd = init?.body as FormData;
+    const entries: Record<string, string> = {};
+    for (const [k, v] of fd.entries()) {
+      entries[k] = typeof v === 'string' ? v : '[file]';
+    }
+    capturedFormEntries.push(entries);
+    const payload = mockResponses[callIndex] || mockResponses[0];
+    callIndex += 1;
+
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const wav = createValidTestWavBuffer(1);
+
+    const enResult = await transcribeWithSarvam(wav, 'en', ['en', 'hi', 'hinglish', 'mr']);
+    assert.equal(capturedFormEntries[0].language_code, 'en-IN');
+    assert.equal(capturedFormEntries[0].mode, 'transcribe');
+    assert.equal(enResult.detectedLanguage, 'en');
+
+    const hiResult = await transcribeWithSarvam(wav, 'hi', ['en', 'hi', 'hinglish', 'mr']);
+    assert.equal(capturedFormEntries[1].language_code, 'hi-IN');
+    assert.equal(capturedFormEntries[1].mode, 'transcribe');
+    assert.equal(hiResult.detectedLanguage, 'hi');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) {
+      delete process.env.SARVAM_API_KEY;
+    } else {
+      process.env.SARVAM_API_KEY = originalKey;
+    }
+  }
+});

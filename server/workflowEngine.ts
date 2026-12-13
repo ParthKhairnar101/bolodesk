@@ -1924,10 +1924,10 @@ function buildInvalidSelectMsg(options: string[], lang: SupportedLanguage): stri
 }
 
 function buildInvalidPhoneMsg(lang: SupportedLanguage): string {
-  if (lang === 'hi') return 'कृपया सही 10 अंकों का मोबाइल नंबर लिखें (जैसे 9876543210)।';
-  if (lang === 'hinglish') return 'Please valid 10-digit mobile number likhein (jaise 9876543210).';
-  if (lang === 'mr') return 'कृपया वैध १० अंकी मोबाईल नंबर सांगा (उदा. 9876543210).';
-  return 'Please enter a valid 10-digit mobile number (e.g., 9876543210).';
+  if (lang === 'hi') return 'कृपया सही मोबाइल नंबर बताएं (जैसे 9876543210)।';
+  if (lang === 'hinglish') return 'Please sahi mobile number batayein (jaise 9876543210).';
+  if (lang === 'mr') return 'कृपया वैध मोबाईल नंबर सांगा (उदा. 9876543210).';
+  return 'Please share a valid mobile number (e.g., 9876543210).';
 }
 
 function buildInterpreterRetryReply(lang: SupportedLanguage): string {
@@ -2244,13 +2244,13 @@ function resolveMatchedServiceField(
 
 function buildCorrectionClarificationMsg(lang: SupportedLanguage): string {
   if (lang === 'hi') {
-    return 'कृपया स्पष्ट रूप से बताएं कि आप किस विवरण को बदलना चाहते हैं और नया मान क्या रखना है (जैसे नया 10 अंकों का मोबाइल नंबर या तारीख)।';
+    return 'कृपया स्पष्ट रूप से बताएं कि आप किस विवरण को बदलना चाहते हैं और नया मान क्या रखना है (जैसे नया मोबाइल नंबर या तारीख)।';
   }
   if (lang === 'hinglish') {
-    return 'Please clear batayein ki aap kaunsi detail change karna chahte hain aur naya value kya hai (jaise naya 10-digit mobile number ya date).';
+    return 'Please clear batayein ki aap kaunsi detail change karna chahte hain aur naya value kya hai (jaise naya mobile number ya date).';
   }
   if (lang === 'mr') {
-    return 'कृपया कोणता तपशील बदलायचा आहे आणि नवीन माहिती काय ठेवायची आहे ते स्पष्ट सांगा (उदा. नवीन १० अंकी मोबाईल नंबर किंवा तारीख).';
+    return 'कृपया कोणता तपशील बदलायचा आहे आणि नवीन माहिती काय ठेवायची आहे ते स्पष्ट सांगा (उदा. नवीन मोबाईल नंबर किंवा तारीख).';
   }
   return 'Could you please specify which detail you would like to update and repeat the new value?';
 }
@@ -3188,13 +3188,20 @@ export function applySemanticInterpretation(
     });
   };
 
-  // Preserve session language for purely numeric/punctuation inputs; otherwise respect validated detected_language
+  // Preserve explicit session language for numeric/neutral inputs or when text does not corroborate a language switch
   const hasLinguisticChars = /[a-zA-Z\u0900-\u097F]/.test(text);
+  const textDetectedLang = hasLinguisticChars
+    ? detectLanguageFromText(text, session.language, business.supportedLanguages)
+    : session.language;
   const lang: SupportedLanguage = !hasLinguisticChars
     ? session.language
-    : business.supportedLanguages.includes(interpretation.detected_language)
-      ? interpretation.detected_language
-      : session.language;
+    : !business.supportedLanguages.includes(interpretation.detected_language)
+      ? session.language
+      : interpretation.detected_language === session.language
+        ? session.language
+        : textDetectedLang === interpretation.detected_language
+          ? interpretation.detected_language
+          : session.language;
 
   const customerMsg: ChatMessage = {
     id: uid('msg'),

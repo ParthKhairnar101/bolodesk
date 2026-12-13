@@ -342,7 +342,7 @@ test('Strict Indian mobile number validation accepts valid formats and rejects i
   assert.equal(badPhoneRes.session.collectedData.mobile_number, undefined);
   assert.equal(badPhoneRes.session.pendingFieldKey, 'mobile_number');
   const reply = badPhoneRes.session.messages[badPhoneRes.session.messages.length - 1]?.content || '';
-  assert.match(reply, /valid 10-digit mobile number/i);
+  assert.match(reply, /valid mobile number/i);
 });
 
 test('Patient-name introductions are normalized without altering actual names or non-name text fields', () => {
@@ -1194,7 +1194,7 @@ test('Semantic 1: Single and multi-field extraction with fillers, phone validati
   assert.equal(badPhoneRes.session.fieldStates?.mobile_number, 'missing');
   assert.match(
     badPhoneRes.session.messages[badPhoneRes.session.messages.length - 1]?.content || '',
-    /valid 10-digit mobile number/i
+    /valid mobile number/i
   );
 
   // Invalid select option triggers select validation prompt
@@ -1933,7 +1933,7 @@ test('Confirmation & phone readback: spaced digits and full field summary withou
   assert.equal(invalidEditRes.session.collectedData.mobile_number, '9876543210');
   assert.match(
     invalidEditRes.session.messages[invalidEditRes.session.messages.length - 1]?.content || '',
-    /valid 10-digit mobile number/i
+    /valid mobile number/i
   );
 });
 

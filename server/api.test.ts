@@ -4,14 +4,22 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after, before } from 'node:test';
-import { closeDb, createSampleBusinessConfig, generateRequestId, getDb, saveBusinessConfig } from './db.ts';
+import {
+  cleanupExpiredDemoWorkspaces,
+  closeDb,
+  createSampleBusinessConfig,
+  generateRequestId,
+  getDb,
+  saveBusinessConfig,
+} from './db.ts';
+import { closeDemoStream, resetAllDemoStreamsForTests } from './demoEvents.ts';
 import { createApiApp } from './routes.ts';
 import {
   SARVAM_CHAT_COMPLETIONS_ENDPOINT,
   SARVAM_INTERPRETER_MODEL,
   type SemanticInterpretation,
 } from './semanticInterpreter.ts';
-import type { BusinessConfig, ConversationSession, ServiceRequestRecord } from './types.ts';
+import type { BusinessConfig, ConversationSession, DemoWorkspace, ServiceRequestRecord } from './types.ts';
 
 let tempDir = '';
 let server: http.Server;
@@ -51,6 +59,7 @@ before(async () => {
 });
 
 after(async () => {
+  resetAllDemoStreamsForTests();
   if (server) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -1081,6 +1090,447 @@ test('API regression: correction overrides confirmation, ungrounded optional fie
       delete process.env.SARVAM_API_KEY;
     }
     await apiJson('/api/business/reset-sample', { method: 'POST' });
+  }
+});
+
+test('Arogya Care defaults, API business config, and spoken phone clarification prompts omit digit-count phrasing', async () => {
+  await apiJson('/api/business/reset-sample', { method: 'POST' });
+  const sample = createSampleBusinessConfig();
+  const sampleJson = JSON.stringify(sample);
+  assert.doesNotMatch(sampleJson, /10-digit/i);
+  assert.doesNotMatch(sampleJson, /10\s*अंक/);
+  assert.doesNotMatch(sampleJson, /१०\s*अंकी/);
+
+  const bizRes = await apiJson<{ business: BusinessConfig }>('/api/business');
+  assert.equal(bizRes.status, 200);
+  const bizJson = JSON.stringify(bizRes.data.business);
+  assert.doesNotMatch(bizJson, /10-digit/i);
+  assert.doesNotMatch(bizJson, /10\s*अंक/);
+  assert.doesNotMatch(bizJson, /१०\s*अंकी/);
+
+  // Test invalid mobile number prompt across languages
+  for (const lang of ['en', 'hi', 'hinglish', 'mr'] as const) {
+    const convRes = await apiJson<{ session: ConversationSession }>('/api/desk/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ language: lang }),
+    });
+    assert.equal(convRes.status, 201);
+    const convId = convRes.data.session.id;
+
+    await apiJson(`/api/desk/conversations/${convId}/message`, {
+      method: 'POST',
+      body: JSON.stringify({ message: 'Book appointment', requestTypeId: 'req_appointment' }),
+    });
+    await apiJson(`/api/desk/conversations/${convId}/message`, {
+      method: 'POST',
+      body: JSON.stringify({ message: 'Asha Kulkarni' }),
+    });
+    const invalidPhoneRes = await apiJson<{ session: ConversationSession }>(
+      `/api/desk/conversations/${convId}/message`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message: '12345' }),
+      }
+    );
+    assert.equal(invalidPhoneRes.status, 200);
+    const reply =
+      invalidPhoneRes.data.session.messages[invalidPhoneRes.data.session.messages.length - 1]
+        ?.content || '';
+    assert.doesNotMatch(reply, /10-digit/i);
+    assert.doesNotMatch(reply, /10\s*अंक/);
+    assert.doesNotMatch(reply, /१०\s*अंकी/);
+  }
+});
+
+test('Temporary voice-setup demo workspace lifecycle is completely isolated from Arogya Care and purges cleanly 30s after End Demo', async () => {
+  await apiJson('/api/business/reset-sample', { method: 'POST' });
+  const initialPermanentReqs = await apiJson<{ requests: ServiceRequestRecord[] }>('/api/requests');
+  assert.equal(initialPermanentReqs.status, 200);
+  const initialPermCount = initialPermanentReqs.data.requests.length;
+
+  // 1. Create blank demo workspace
+  const createRes = await apiJson<{ workspace: DemoWorkspace }>('/api/demo/workspaces', {
+    method: 'POST',
+    body: JSON.stringify({ language: 'en' }),
+  });
+  assert.equal(createRes.status, 201);
+  const ws0 = createRes.data.workspace;
+  assert.equal(ws0.status, 'draft');
+  assert.equal(ws0.draftBusiness.name, '');
+  assert.doesNotMatch(JSON.stringify(ws0.draftBusiness), /Arogya/i);
+
+  // 2. Incomplete confirm is rejected with 400
+  const badConfirm = await apiJson(`/api/demo/workspaces/${ws0.token}/confirm`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  assert.equal(badConfirm.status, 400);
+
+  // 3. Multi-turn voice setup turns build a distinct business
+  const turn1 = await apiJson<{ workspace: DemoWorkspace }>(
+    `/api/demo/workspaces/${ws0.token}/setup/turn`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        message:
+          'My business name is BloomBake Studio located at MG Road, Pune. We offer Belgian Chocolate Cake for Rs. 1,200, and for order we collect customer name and mobile number.',
+      }),
+    }
+  );
+  assert.equal(turn1.status, 200);
+  assert.equal(turn1.data.workspace.draftBusiness.name, 'BloomBake Studio');
+
+  // Permanent Arogya business stays completely untouched
+  const permBizCheck = await apiJson<{ business: BusinessConfig }>('/api/business');
+  assert.equal(permBizCheck.data.business.name, 'Arogya Care Dental & Diagnostics');
+
+  // 4. Confirm setup -> status becomes 'confirmed' and ZERO fake requests exist
+  const confirmRes = await apiJson<{ workspace: DemoWorkspace }>(
+    `/api/demo/workspaces/${ws0.token}/confirm`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  assert.equal(confirmRes.status, 200);
+  assert.equal(confirmRes.data.workspace.status, 'confirmed');
+  const getAfterConfirm = await apiJson<{ workspace: DemoWorkspace; requests: ServiceRequestRecord[] }>(
+    `/api/demo/workspaces/${ws0.token}`
+  );
+  assert.equal(getAfterConfirm.status, 200);
+  assert.equal(getAfterConfirm.data.requests.length, 0);
+
+  // 5. Launch independent Web-Only customer session and submit a DEMO-* request
+  const startCust = await apiJson<{
+    workspace: DemoWorkspace;
+    business: BusinessConfig;
+    session: ConversationSession;
+  }>(`/api/demo/workspaces/${ws0.token}/customer/session`, {
+    method: 'POST',
+    body: JSON.stringify({ origin: 'web', language: 'en' }),
+  });
+  assert.equal(startCust.status, 201);
+  assert.equal(startCust.data.business.name, 'BloomBake Studio');
+
+  await apiJson(`/api/demo/workspaces/${ws0.token}/customer/message`, {
+    method: 'POST',
+    body: JSON.stringify({
+      message: 'Place cake order',
+      requestTypeId: startCust.data.business.requestTypes[0].id,
+    }),
+  });
+  await apiJson(`/api/demo/workspaces/${ws0.token}/customer/fields`, {
+    method: 'POST',
+    body: JSON.stringify({
+      fields: {
+        customer_name: 'Neha Joshi',
+        mobile_number: '9822011223',
+      },
+    }),
+  });
+  const submitDemoReq = await apiJson<{ session: ConversationSession; request: ServiceRequestRecord | null }>(
+    `/api/demo/workspaces/${ws0.token}/customer/message`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ message: 'Confirm', action: 'confirm' }),
+    }
+  );
+  assert.equal(submitDemoReq.status, 200);
+  assert.equal(submitDemoReq.data.session.state, 'submitted');
+  assert.ok(submitDemoReq.data.request);
+  assert.match(submitDemoReq.data.request.id, /^DEMO-/);
+
+  // Verify owner action works on temp demo request & does NOT pollute permanent /api/requests
+  const demoApprove = await apiJson<{ request: ServiceRequestRecord }>(
+    `/api/demo/workspaces/${ws0.token}/requests/${submitDemoReq.data.request.id}/action`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ action: 'approve', note: 'Baking confirmed' }),
+    }
+  );
+  assert.equal(demoApprove.status, 200);
+  assert.equal(demoApprove.data.request.status, 'approved');
+
+  const permanentReqsAfterDemo = await apiJson<{ requests: ServiceRequestRecord[] }>('/api/requests');
+  assert.equal(permanentReqsAfterDemo.data.requests.length, initialPermCount);
+  assert.equal(
+    permanentReqsAfterDemo.data.requests.some((r) => r.id.startsWith('DEMO-')),
+    false
+  );
+
+  // 6. End Demo sets 30s expiresAt window, rejects new customer messages, and purges after 30s
+  const endRes = await apiJson<{ workspace: DemoWorkspace }>(`/api/demo/workspaces/${ws0.token}/end`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  assert.equal(endRes.status, 200);
+  assert.equal(endRes.data.workspace.status, 'ended');
+  assert.ok(endRes.data.workspace.endedAt);
+  assert.ok(endRes.data.workspace.expiresAt);
+  const ttlMs =
+    new Date(endRes.data.workspace.expiresAt).getTime() -
+    new Date(endRes.data.workspace.endedAt).getTime();
+  assert.ok(ttlMs >= 29_000 && ttlMs <= 31_000);
+
+  const blockedMsgAfterEnd = await apiJson<{ error?: string; ended?: boolean }>(
+    `/api/demo/workspaces/${ws0.token}/customer/message`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ message: 'Hello?' }),
+    }
+  );
+  assert.equal(blockedMsgAfterEnd.status, 410);
+
+  // Trigger deterministic +31s cleanup & verify complete purge + 410
+  const cleanup = cleanupExpiredDemoWorkspaces(new Date(Date.now() + 31_000));
+  assert.ok(cleanup.deletedTokens.includes(ws0.token));
+  for (const t of cleanup.deletedTokens) {
+    closeDemoStream(t);
+  }
+
+  const afterPurge = await apiJson<{ expired?: boolean }>(`/api/demo/workspaces/${ws0.token}`);
+  assert.equal(afterPurge.status, 410);
+  assert.equal(afterPurge.data.expired, true);
+
+  // Arogya Care permanent business and requests remain 100% intact
+  const permBizFinal = await apiJson<{ business: BusinessConfig }>('/api/business');
+  assert.equal(permBizFinal.data.business.name, 'Arogya Care Dental & Diagnostics');
+  const permReqsFinal = await apiJson<{ requests: ServiceRequestRecord[] }>('/api/requests');
+  assert.equal(permReqsFinal.data.requests.length, initialPermCount);
+});
+
+test('Mobile + Desktop SSE Live Monitor mirrors customer messages, language switches, requests, Last-Event-ID replay, and enforces observer/origin lock', async () => {
+  // 1. Setup & confirm workspace
+  const createRes = await apiJson<{ workspace: DemoWorkspace }>('/api/demo/workspaces', {
+    method: 'POST',
+    body: JSON.stringify({ language: 'en' }),
+  });
+  const token = createRes.data.workspace.token;
+
+  await apiJson(`/api/demo/workspaces/${token}/setup/turn`, {
+    method: 'POST',
+    body: JSON.stringify({
+      message:
+        'My business name is ZenFit Studio located at Baner, Pune. We offer Yoga Trial for Rs. 250, and for booking we collect customer name and mobile number.',
+    }),
+  });
+  const confirmRes = await apiJson<{ workspace: DemoWorkspace }>(
+    `/api/demo/workspaces/${token}/confirm`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  assert.equal(confirmRes.status, 200);
+
+  // 2. Start mobile customer session -> origin locks to 'mobile'
+  const mobStart = await apiJson<{
+    workspace: DemoWorkspace;
+    business: BusinessConfig;
+    session: ConversationSession;
+  }>(`/api/demo/workspaces/${token}/customer/session`, {
+    method: 'POST',
+    body: JSON.stringify({ origin: 'mobile', language: 'en' }),
+  });
+  assert.equal(mobStart.status, 201);
+  assert.equal(mobStart.data.workspace.origin, 'mobile');
+
+  // Observer caller and web caller cannot start or mutate mobile session (403)
+  const observerBlockedStart = await apiJson(`/api/demo/workspaces/${token}/customer/session`, {
+    method: 'POST',
+    headers: { 'x-bolodesk-role': 'observer' },
+    body: JSON.stringify({ origin: 'web' }),
+  });
+  assert.equal(observerBlockedStart.status, 403);
+
+  const webOriginConflict = await apiJson(`/api/demo/workspaces/${token}/customer/session`, {
+    method: 'POST',
+    body: JSON.stringify({ origin: 'web' }),
+  });
+  assert.equal(webOriginConflict.status, 403);
+
+  const observerBlockedMsg = await apiJson(`/api/demo/workspaces/${token}/customer/message`, {
+    method: 'POST',
+    headers: { 'x-bolodesk-role': 'observer' },
+    body: JSON.stringify({ message: 'Should fail' }),
+  });
+  assert.equal(observerBlockedMsg.status, 403);
+
+  // 3. Open live SSE subscription from Desktop monitor
+  const sseAbort = new AbortController();
+  const sseResponse = await fetch(`${baseUrl}/api/demo/workspaces/${token}/events`, {
+    signal: sseAbort.signal,
+  });
+  assert.equal(sseResponse.status, 200);
+  assert.match(sseResponse.headers.get('content-type') || '', /text\/event-stream/);
+  const reader = sseResponse.body!.getReader();
+  const decoder = new TextDecoder();
+
+  const receivedFrames: Array<{ id: number; event: string; payload: { type: string; seq: number } }> = [];
+  let buffer = '';
+  const readUntil = async (predicate: () => boolean) => {
+    const deadline = Date.now() + 3000;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for SSE frames. Received so far: ${receivedFrames.map((f) => f.event).join(', ')}`);
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() || '';
+      for (const blk of blocks) {
+        if (!blk.trim() || blk.startsWith(':')) continue;
+        let id = 0;
+        let event = '';
+        let dataLine = '';
+        for (const line of blk.split('\n')) {
+          if (line.startsWith('id: ')) id = Number.parseInt(line.slice(4), 10);
+          else if (line.startsWith('event: ')) event = line.slice(7).trim();
+          else if (line.startsWith('data: ')) dataLine += line.slice(6);
+        }
+        if (event && dataLine) {
+          receivedFrames.push({ id, event, payload: JSON.parse(dataLine) });
+        }
+      }
+    }
+  };
+
+  await readUntil(() => receivedFrames.some((f) => f.event === 'snapshot'));
+
+  // 4. Perform mobile customer language switch, field collection & request submission
+  await apiJson(`/api/demo/workspaces/${token}/customer/language`, {
+    method: 'POST',
+    body: JSON.stringify({ language: 'hi' }),
+  });
+  await apiJson(`/api/demo/workspaces/${token}/customer/message`, {
+    method: 'POST',
+    body: JSON.stringify({
+      message: 'Book session',
+      requestTypeId: mobStart.data.business.requestTypes[0].id,
+    }),
+  });
+  await apiJson(`/api/demo/workspaces/${token}/customer/fields`, {
+    method: 'POST',
+    body: JSON.stringify({
+      fields: { customer_name: 'Karan Mehta', mobile_number: '9811122334' },
+    }),
+  });
+  await apiJson(`/api/demo/workspaces/${token}/customer/message`, {
+    method: 'POST',
+    body: JSON.stringify({ message: 'Confirm', action: 'confirm' }),
+  });
+
+  await readUntil(
+    () =>
+      receivedFrames.some((f) => f.event === 'language.changed') &&
+      receivedFrames.some((f) => f.event === 'message.created') &&
+      receivedFrames.some((f) => f.event === 'request.created')
+  );
+
+  // Verify monotonic sequence IDs
+  const seqs = receivedFrames.map((f) => f.payload.seq);
+  for (let i = 1; i < seqs.length; i += 1) {
+    assert.ok(seqs[i] > seqs[i - 1]);
+  }
+
+  // Test Last-Event-ID replay from seq before request.created
+  const firstFrameId = receivedFrames.find((f) => f.event === 'language.changed')?.id || 0;
+  sseAbort.abort();
+
+  const replayAbort = new AbortController();
+  const replayRes = await fetch(`${baseUrl}/api/demo/workspaces/${token}/events`, {
+    headers: { 'Last-Event-ID': String(firstFrameId) },
+    signal: replayAbort.signal,
+  });
+  assert.equal(replayRes.status, 200);
+  const replayReader = replayRes.body!.getReader();
+  let replayText = '';
+  const replayDeadline = Date.now() + 2000;
+  while (Date.now() < replayDeadline && !replayText.includes('event: request.created')) {
+    const chunk = await replayReader.read();
+    if (chunk.done) break;
+    replayText += decoder.decode(chunk.value, { stream: true });
+  }
+  assert.match(replayText, /event: request\.created/);
+  replayAbort.abort();
+
+  // Cleanup ended workspace immediately
+  await apiJson(`/api/demo/workspaces/${token}/end`, { method: 'POST', body: JSON.stringify({}) });
+  cleanupExpiredDemoWorkspaces(new Date(Date.now() + 31_000));
+});
+
+test('POST /api/voice/transcribe accepts demoToken and applies the demo business supportedLanguages', async () => {
+  const createRes = await apiJson<{ workspace: DemoWorkspace }>('/api/demo/workspaces', {
+    method: 'POST',
+    body: JSON.stringify({ language: 'mr' }),
+  });
+  const token = createRes.data.workspace.token;
+
+  await apiJson(`/api/demo/workspaces/${token}/draft`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      draftBusiness: {
+        ...createRes.data.workspace.draftBusiness,
+        name: 'Marathi Craft Store',
+        description: 'Handmade crafts',
+        supportedLanguages: ['mr'],
+      },
+    }),
+  });
+
+  const realFetch = globalThis.fetch;
+  const prevSarvamKey = process.env.SARVAM_API_KEY;
+  process.env.SARVAM_API_KEY = 'mock_sarvam_demotoken_key';
+  let capturedLangCode = '';
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('https://api.sarvam.ai/speech-to-text')) {
+      const fd = init?.body as FormData;
+      capturedLangCode = String(fd.get('language_code') || '');
+      return new Response(
+        JSON.stringify({ transcript: 'माझ्या दुकानाचे नाव मराठी क्राफ्ट स्टोअर आहे', language_code: 'mr-IN' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return realFetch(input as RequestInfo | URL, init);
+  }) as typeof fetch;
+
+  try {
+    // Build a valid minimal 16kHz 1s WAV buffer
+    const dataBytes = 16000 * 2;
+    const wavBuf = Buffer.alloc(44 + dataBytes);
+    wavBuf.write('RIFF', 0, 'ascii');
+    wavBuf.writeUInt32LE(36 + dataBytes, 4);
+    wavBuf.write('WAVE', 8, 'ascii');
+    wavBuf.write('fmt ', 12, 'ascii');
+    wavBuf.writeUInt32LE(16, 16);
+    wavBuf.writeUInt16LE(1, 20);
+    wavBuf.writeUInt16LE(1, 22);
+    wavBuf.writeUInt32LE(16000, 24);
+    wavBuf.writeUInt32LE(32000, 28);
+    wavBuf.writeUInt16LE(2, 32);
+    wavBuf.writeUInt16LE(16, 34);
+    wavBuf.write('data', 36, 'ascii');
+    wavBuf.writeUInt32LE(dataBytes, 40);
+
+    const form = new FormData();
+    form.append('audio', new Blob([wavBuf], { type: 'audio/wav' }), 'clip.wav');
+    form.append('languageHint', 'mr');
+    form.append('demoToken', token);
+
+    const res = await fetch(`${baseUrl}/api/voice/transcribe`, {
+      method: 'POST',
+      body: form,
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { detectedLanguage: string; sarvamLanguageCode: string };
+    assert.equal(capturedLangCode, 'mr-IN');
+    assert.equal(body.detectedLanguage, 'mr');
+  } finally {
+    globalThis.fetch = realFetch;
+    if (prevSarvamKey !== undefined) {
+      process.env.SARVAM_API_KEY = prevSarvamKey;
+    } else {
+      delete process.env.SARVAM_API_KEY;
+    }
+    await apiJson(`/api/demo/workspaces/${token}/end`, { method: 'POST', body: JSON.stringify({}) });
+    cleanupExpiredDemoWorkspaces(new Date(Date.now() + 31_000));
   }
 });
 

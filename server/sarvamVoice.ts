@@ -168,6 +168,14 @@ function mapSarvamLangCode(
   if (detectedFromText === 'hinglish') {
     return 'hinglish';
   }
+  if (detectedFromText === 'en' && supportedLanguages.includes('en')) {
+    // Keep explicit English / Latin English transcripts from being misclassified as hi-IN on short phrases
+    if (fallbackHint === 'en' || sarvamCode === 'en-IN' || !/[\u0900-\u097F]/.test(transcript)) {
+      if (fallbackHint === 'en' || sarvamCode === 'en-IN') {
+        return 'en';
+      }
+    }
+  }
 
   if (sarvamCode === 'mr-IN' && supportedLanguages.includes('mr')) {
     return 'mr';
@@ -176,6 +184,7 @@ function mapSarvamLangCode(
   if (sarvamCode === 'hi-IN') {
     if (detectedFromText === 'hi' && supportedLanguages.includes('hi')) return 'hi';
     if (supportedLanguages.includes('hinglish') && fallbackHint === 'hinglish') return 'hinglish';
+    if (detectedFromText === 'en' && fallbackHint === 'en' && supportedLanguages.includes('en')) return 'en';
     if (supportedLanguages.includes('hi')) return 'hi';
   }
 
@@ -202,7 +211,14 @@ export async function transcribeWithSarvam(
   const wavMeta = validateWavBuffer(wavBuffer);
   const modeUsed: 'transcribe' | 'codemix' =
     languageHint === 'hinglish' || languageHint === 'auto' ? 'codemix' : 'transcribe';
-  const sarvamLanguageCodeParam = languageHint === 'mr' ? 'mr-IN' : 'unknown';
+  const sarvamLanguageCodeParam =
+    languageHint === 'mr'
+      ? 'mr-IN'
+      : languageHint === 'hi'
+        ? 'hi-IN'
+        : languageHint === 'en'
+          ? 'en-IN'
+          : 'unknown';
 
   const formData = new FormData();
   const audioBytes = new Uint8Array(wavBuffer);

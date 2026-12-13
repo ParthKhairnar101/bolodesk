@@ -20,6 +20,7 @@ export function TopNav({
       label: pendingInboxCount > 0 ? `Owner Inbox (${pendingInboxCount})` : 'Owner Inbox',
     },
     { id: 'setup', label: 'Business Setup' },
+    { id: 'voice_setup', label: 'Voice Setup Demo' },
   ];
 
   const primaryActionLabel =

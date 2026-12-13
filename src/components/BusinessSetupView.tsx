@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Check,
+  Mic,
   Plus,
   RotateCcw,
   Save,
@@ -19,6 +20,7 @@ import type {
 interface BusinessSetupViewProps {
   business: BusinessConfig;
   onBusinessSaved: (updated: BusinessConfig) => void;
+  onOpenVoiceSetup?: () => void;
 }
 
 type SetupSection =
@@ -72,7 +74,11 @@ function makeUniqueFieldKey(baseSlug: string, fields: RequestFieldConfig[], curr
   return `${baseSlug}_${suffix}`;
 }
 
-export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupViewProps) {
+export function BusinessSetupView({
+  business,
+  onBusinessSaved,
+  onOpenVoiceSetup,
+}: BusinessSetupViewProps) {
   const [draft, setDraft] = useState<BusinessConfig>(business);
   const [section, setSection] = useState<SetupSection>('profile');
   const [saving, setSaving] = useState(false);
@@ -190,12 +196,12 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
           label: 'Mobile Number',
           type: 'phone',
           required: true,
-          placeholder: '10-digit mobile number',
+          placeholder: 'Enter mobile number',
           options: [],
-          promptEn: 'Please share your 10-digit mobile number.',
-          promptHi: 'कृपया अपना 10 अंकों का मोबाइल नंबर बताएं।',
-          promptHinglish: 'Apna 10-digit mobile number share kar dijiye.',
-          promptMr: 'कृपया तुमचा १० अंकी मोबाईल नंबर सांगा.',
+          promptEn: 'Please share your mobile number.',
+          promptHi: 'कृपया अपना मोबाइल नंबर बताएं।',
+          promptHinglish: 'Apna mobile number share kar dijiye.',
+          promptMr: 'कृपया तुमचा मोबाईल नंबर सांगा.',
         },
       ],
     };
@@ -247,6 +253,16 @@ export function BusinessSetupView({ business, onBusinessSaved }: BusinessSetupVi
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {onOpenVoiceSetup && (
+            <button
+              type="button"
+              onClick={onOpenVoiceSetup}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0F766E] bg-[#F0FDFA] border border-[#CCFBF1] hover:border-[#0F766E] rounded-lg transition-colors cursor-pointer"
+            >
+              <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+              Set Up My Business by Voice
+            </button>
+          )}
           <button
             type="button"
             disabled={saving}

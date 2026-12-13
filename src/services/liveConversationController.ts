@@ -69,6 +69,7 @@ export interface LiveConversationSnapshot {
   error: string | null;
   notice: string | null;
   autoplayBlockedMessage: LiveSpeechMessage | null;
+  pendingLanguageSwitch: SupportedLanguage | null;
 }
 
 export interface LiveConversationDeps<TStream = MediaStream> {
@@ -87,6 +88,10 @@ export interface LiveConversationDeps<TStream = MediaStream> {
     conversationId: string,
     transcript: string
   ) => Promise<{ session: ConversationSession; request: ServiceRequestRecord | null }>;
+  switchLanguage?: (
+    conversationId: string,
+    language: SupportedLanguage
+  ) => Promise<{ session: ConversationSession }>;
   playMessage: (msg: LiveSpeechMessage) => Promise<void>;
   stopPlayback?: () => void;
   onStateChange: (snapshot: LiveConversationSnapshot) => void;
@@ -98,10 +103,13 @@ export function resolveVadLanguageHint(
   sessionLanguage: SupportedLanguage,
   supportedLanguages: SupportedLanguage[]
 ): SupportedLanguage {
-  if (sessionLanguage === 'mr') return 'mr';
-  if (sessionLanguage === 'hi') return 'hi';
-  if (supportedLanguages.includes('hinglish')) return 'hinglish';
-  return sessionLanguage;
+  if (supportedLanguages.length === 0) {
+    return sessionLanguage;
+  }
+  if (supportedLanguages.includes(sessionLanguage)) {
+    return sessionLanguage;
+  }
+  return supportedLanguages[0];
 }
 
 export function getInitialGreetingFromSession(
@@ -140,6 +148,7 @@ export interface LiveConversationController {
   pause: () => Promise<void>;
   resume: () => Promise<void>;
   stop: () => Promise<void>;
+  requestLanguageSwitch: (language: SupportedLanguage) => Promise<void>;
   updateSessionContext: (session: ConversationSession, business: BusinessConfig) => Promise<void>;
   destroy: () => Promise<void>;
 }
@@ -152,6 +161,7 @@ export function createLiveConversationController<TStream = MediaStream>(
   let error: string | null = null;
   let notice: string | null = null;
   let autoplayBlockedMessage: LiveSpeechMessage | null = null;
+  let pendingLanguageSwitch: SupportedLanguage | null = null;
   let blockedBeforeVadStart = false;
   let turnInFlight = false;
   let userPaused = false;
@@ -172,6 +182,7 @@ export function createLiveConversationController<TStream = MediaStream>(
       error,
       notice,
       autoplayBlockedMessage,
+      pendingLanguageSwitch,
     });
   };
 
@@ -181,6 +192,7 @@ export function createLiveConversationController<TStream = MediaStream>(
       error?: string | null;
       notice?: string | null;
       autoplayBlockedMessage?: LiveSpeechMessage | null;
+      pendingLanguageSwitch?: SupportedLanguage | null;
     }
   ) => {
     status = nextStatus;
@@ -189,6 +201,9 @@ export function createLiveConversationController<TStream = MediaStream>(
       if ('notice' in patch) notice = patch.notice ?? null;
       if ('autoplayBlockedMessage' in patch) {
         autoplayBlockedMessage = patch.autoplayBlockedMessage ?? null;
+      }
+      if ('pendingLanguageSwitch' in patch) {
+        pendingLanguageSwitch = patch.pendingLanguageSwitch ?? null;
       }
     }
     emit();
@@ -256,6 +271,139 @@ export function createLiveConversationController<TStream = MediaStream>(
       }
       return false;
     }
+  };
+
+  const performLiveLanguageSwitch = async (
+    targetLang: SupportedLanguage,
+    expectedRunId: number
+  ) => {
+    if (
+      destroyed ||
+      expectedRunId !== runId ||
+      !currentSession ||
+      !currentBusiness ||
+      !deps.switchLanguage
+    ) {
+      pendingLanguageSwitch = null;
+      return;
+    }
+    if (!currentBusiness.supportedLanguages.includes(targetLang)) {
+      pendingLanguageSwitch = null;
+      emit();
+      return;
+    }
+    if (currentSession.language === targetLang) {
+      pendingLanguageSwitch = null;
+      emit();
+      return;
+    }
+
+    turnInFlight = true;
+    pendingLanguageSwitch = null;
+    const wasPaused = userPaused;
+
+    await safePauseVad();
+    if (destroyed || expectedRunId !== runId) {
+      turnInFlight = false;
+      return;
+    }
+
+    try {
+      deps.stopPlayback?.();
+    } catch {
+      // Ignore stop playback errors
+    }
+
+    setSnapshot('thinking', { error: null, notice: null, pendingLanguageSwitch: null });
+
+    let nextSession: ConversationSession;
+    try {
+      const res = await deps.switchLanguage(currentSession.id, targetLang);
+      nextSession = res.session;
+    } catch (err) {
+      turnInFlight = false;
+      if (destroyed || expectedRunId !== runId) return;
+      error = err instanceof Error ? err.message : 'Unable to switch conversation language.';
+      if (wasPaused) {
+        setSnapshot('paused', { error });
+      } else {
+        await safeResumeVad(expectedRunId);
+      }
+      return;
+    }
+
+    if (destroyed || expectedRunId !== runId) {
+      turnInFlight = false;
+      return;
+    }
+
+    // If the user tapped a newer language while switchLanguage was in flight, chain immediately without speaking stale ack.
+    if (pendingLanguageSwitch && pendingLanguageSwitch !== nextSession.language) {
+      const chainedLang = pendingLanguageSwitch;
+      currentSession = nextSession;
+      deps.onSessionUpdate(nextSession);
+      turnInFlight = false;
+      await performLiveLanguageSwitch(chainedLang, expectedRunId);
+      return;
+    }
+
+    currentSession = nextSession;
+    deps.onSessionUpdate(nextSession);
+
+    const switchMsg = getLatestAssistantMessage(nextSession.messages);
+    if (switchMsg) {
+      setSnapshot('assistant_speaking', { error: null, notice: null });
+      try {
+        await deps.playMessage(switchMsg);
+        if (destroyed || expectedRunId !== runId) {
+          turnInFlight = false;
+          return;
+        }
+        deps.playedMessageIds.add(switchMsg.id);
+      } catch (err) {
+        if (destroyed || expectedRunId !== runId) {
+          turnInFlight = false;
+          return;
+        }
+        if (err instanceof AutoplayBlockedError) {
+          autoplayBlockedMessage = switchMsg;
+          blockedBeforeVadStart = !vad;
+          turnInFlight = false;
+          setSnapshot('paused', {
+            autoplayBlockedMessage: switchMsg,
+            notice: 'Browser blocked audio playback. Tap Play & Resume to hear the language confirmation.',
+          });
+          return;
+        }
+        notice =
+          err instanceof Error && err.message
+            ? `${err.message} Continuing in ${targetLang}.`
+            : 'Unable to play language confirmation audio.';
+      }
+    }
+
+    if (destroyed || expectedRunId !== runId) {
+      turnInFlight = false;
+      return;
+    }
+
+    if (pendingLanguageSwitch && pendingLanguageSwitch !== currentSession.language) {
+      const nextQueued = pendingLanguageSwitch;
+      turnInFlight = false;
+      await performLiveLanguageSwitch(nextQueued, expectedRunId);
+      return;
+    }
+
+    turnInFlight = false;
+    if (wasPaused || userPaused) {
+      setSnapshot('paused');
+      return;
+    }
+    if (!vad) {
+      await initAndStartVad(expectedRunId);
+      return;
+    }
+    await safeResumeVad(expectedRunId);
   };
 
   const handleSpeechSegment = async (audio: Float32Array, expectedRunId: number) => {
@@ -354,6 +502,11 @@ export function createLiveConversationController<TStream = MediaStream>(
       return;
     }
 
+    const hadPendingLangSwitch =
+      pendingLanguageSwitch !== null && pendingLanguageSwitch !== sendRes.session.language;
+    const queuedLang = hadPendingLangSwitch ? pendingLanguageSwitch : null;
+
+    // Never let an older in-flight turn's language overwrite a newly queued target language.
     currentSession = sendRes.session;
     deps.onSessionUpdate(sendRes.session);
     if (sendRes.request) {
@@ -364,7 +517,7 @@ export function createLiveConversationController<TStream = MediaStream>(
       sendRes.session.state === 'submitted' || sendRes.session.state === 'escalated';
     const latestAssistant = getLatestAssistantMessage(sendRes.session.messages);
 
-    if (latestAssistant) {
+    if (latestAssistant && !queuedLang) {
       setSnapshot('assistant_speaking', { error: null, notice: null });
       try {
         await deps.playMessage(latestAssistant);
@@ -410,7 +563,18 @@ export function createLiveConversationController<TStream = MediaStream>(
       return;
     }
 
+    const pendingAfterTurn =
+      pendingLanguageSwitch && pendingLanguageSwitch !== currentSession.language
+        ? pendingLanguageSwitch
+        : queuedLang;
+    if (!isTerminal && pendingAfterTurn && deps.switchLanguage) {
+      turnInFlight = false;
+      await performLiveLanguageSwitch(pendingAfterTurn, expectedRunId);
+      return;
+    }
+
     if (isTerminal) {
+      pendingLanguageSwitch = null;
       turnInFlight = false;
       await stop();
       return;
@@ -517,11 +681,13 @@ export function createLiveConversationController<TStream = MediaStream>(
     turnInFlight = false;
     userPaused = false;
     blockedBeforeVadStart = false;
+    pendingLanguageSwitch = null;
 
     setSnapshot('starting', {
       error: null,
       notice: null,
       autoplayBlockedMessage: null,
+      pendingLanguageSwitch: null,
     });
 
     try {
@@ -557,7 +723,7 @@ export function createLiveConversationController<TStream = MediaStream>(
       deps.greetingHandledSessions.add(session.id);
     }
 
-    if (playGreetingFirst && greeting) {
+    if (playGreetingFirst && greeting && !pendingLanguageSwitch) {
       setSnapshot('assistant_speaking');
       try {
         await deps.playMessage(greeting);
@@ -588,6 +754,12 @@ export function createLiveConversationController<TStream = MediaStream>(
 
     if (destroyed || myRun !== runId) {
       releaseUnusedStream();
+      return;
+    }
+
+    if (pendingLanguageSwitch && pendingLanguageSwitch !== currentSession.language && deps.switchLanguage) {
+      const target = pendingLanguageSwitch;
+      await performLiveLanguageSwitch(target, myRun);
       return;
     }
 
@@ -702,6 +874,7 @@ export function createLiveConversationController<TStream = MediaStream>(
     turnInFlight = false;
     userPaused = false;
     blockedBeforeVadStart = false;
+    pendingLanguageSwitch = null;
 
     try {
       deps.stopPlayback?.();
@@ -720,8 +893,41 @@ export function createLiveConversationController<TStream = MediaStream>(
         error: null,
         notice: null,
         autoplayBlockedMessage: null,
+        pendingLanguageSwitch: null,
       });
     }
+  };
+
+  const requestLanguageSwitch = async (language: SupportedLanguage) => {
+    if (destroyed || !currentSession || !currentBusiness || !deps.switchLanguage) {
+      return;
+    }
+    if (!currentBusiness.supportedLanguages.includes(language)) {
+      return;
+    }
+    if (!isActiveStatus(status)) {
+      return;
+    }
+
+    // If a turn, startup, speech segment, or playback is in flight, queue safely at the turn boundary.
+    if (
+      turnInFlight ||
+      status === 'starting' ||
+      status === 'customer_speaking' ||
+      status === 'transcribing' ||
+      status === 'thinking' ||
+      status === 'assistant_speaking'
+    ) {
+      if (language === currentSession.language) {
+        pendingLanguageSwitch = null;
+      } else {
+        pendingLanguageSwitch = language;
+      }
+      emit();
+      return;
+    }
+
+    await performLiveLanguageSwitch(language, runId);
   };
 
   const updateSessionContext = async (
@@ -729,15 +935,27 @@ export function createLiveConversationController<TStream = MediaStream>(
     business: BusinessConfig
   ) => {
     const prevId = currentSession?.id ?? null;
-    currentSession = session;
     currentBusiness = business;
 
     if (prevId !== null && prevId !== session.id) {
+      currentSession = session;
+      pendingLanguageSwitch = null;
       if (status !== 'idle') {
         await stop();
       }
       return;
     }
+
+    // Ignore stale session snapshots carrying fewer messages than what the controller already applied.
+    if (
+      currentSession &&
+      currentSession.id === session.id &&
+      session.messages.length < currentSession.messages.length
+    ) {
+      return;
+    }
+
+    currentSession = session;
 
     if (
       (session.state === 'submitted' || session.state === 'escalated') &&
@@ -755,6 +973,7 @@ export function createLiveConversationController<TStream = MediaStream>(
     turnInFlight = false;
     userPaused = false;
     blockedBeforeVadStart = false;
+    pendingLanguageSwitch = null;
 
     try {
       deps.stopPlayback?.();
@@ -776,11 +995,13 @@ export function createLiveConversationController<TStream = MediaStream>(
       error,
       notice,
       autoplayBlockedMessage,
+      pendingLanguageSwitch,
     }),
     start,
     pause,
     resume,
     stop,
+    requestLanguageSwitch,
     updateSessionContext,
     destroy,
   };

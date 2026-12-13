@@ -21,6 +21,11 @@ interface OwnerInboxViewProps {
   focusedRequestId: string | null;
   onRequestsUpdated: (requests: ServiceRequestRecord[]) => void;
   onRefresh: () => Promise<void>;
+  onPerformAction?: (
+    requestId: string,
+    action: 'approve' | 'reject' | 'request_info' | 'mark_callback',
+    note?: string
+  ) => Promise<{ request: ServiceRequestRecord }>;
 }
 
 const STATUS_META: Record<
@@ -68,6 +73,7 @@ export function OwnerInboxView({
   focusedRequestId,
   onRequestsUpdated,
   onRefresh,
+  onPerformAction,
 }: OwnerInboxViewProps) {
   const [statusFilter, setStatusFilter] = useState<'all' | RequestStatus>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -167,7 +173,9 @@ export function OwnerInboxView({
     setActionError(null);
     setActionFeedback(null);
     try {
-      const res = await api.performRequestAction(selectedRequest.id, action, noteValue);
+      const res = onPerformAction
+        ? await onPerformAction(selectedRequest.id, action, noteValue)
+        : await api.performRequestAction(selectedRequest.id, action, noteValue);
       const updatedList = requests.map((r) => (r.id === res.request.id ? res.request : r));
       onRequestsUpdated(updatedList);
       await runGuardedRefresh(false);

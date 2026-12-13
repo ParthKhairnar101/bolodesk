@@ -21,11 +21,12 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import {
   AutoplayBlockedError,
   createLiveConversationController,
   LIVE_STATUS_LABELS,
+  resolveVadLanguageHint,
   type LiveConversationController,
   type LiveConversationSnapshot,
   type LiveSpeechMessage,
@@ -56,6 +57,9 @@ interface CustomerVoiceDeskViewProps {
   business: BusinessConfig;
   session: ConversationSession | null;
   isCustomerMode?: boolean;
+  demoToken?: string | null;
+  onEndDemo?: () => Promise<void> | void;
+  onDemoExpired?: (message: string) => void;
   onSessionChange: (session: ConversationSession) => void;
   onRequestCreated: (request: ServiceRequestRecord) => void;
   onNavigate: (screen: ActiveScreen, focusRequestId?: string) => void;
@@ -91,6 +95,9 @@ export function CustomerVoiceDeskView({
   business,
   session,
   isCustomerMode = false,
+  demoToken = null,
+  onEndDemo,
+  onDemoExpired,
   onSessionChange,
   onRequestCreated,
   onNavigate,
@@ -119,6 +126,7 @@ export function CustomerVoiceDeskView({
     error: null,
     notice: null,
     autoplayBlockedMessage: null,
+    pendingLanguageSwitch: null,
   });
 
   // Transcript review before sending (push-to-talk fallback)
@@ -150,11 +158,14 @@ export function CustomerVoiceDeskView({
   const playbackAbortRef = useRef<(() => void) | null>(null);
   const isStartingVoiceRef = useRef(false);
   const convGenerationRef = useRef(0);
+  const langSwitchSeqRef = useRef(0);
   const prevSessionIdRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
 
   const onSessionChangeRef = useRef(onSessionChange);
   const onRequestCreatedRef = useRef(onRequestCreated);
+  const demoTokenRef = useRef<string | null>(demoToken);
+  const onDemoExpiredRef = useRef(onDemoExpired);
   const liveControllerRef = useRef<LiveConversationController | null>(null);
 
   useEffect(() => {
@@ -164,6 +175,14 @@ export function CustomerVoiceDeskView({
   useEffect(() => {
     onRequestCreatedRef.current = onRequestCreated;
   }, [onRequestCreated]);
+
+  useEffect(() => {
+    demoTokenRef.current = demoToken;
+  }, [demoToken]);
+
+  useEffect(() => {
+    onDemoExpiredRef.current = onDemoExpired;
+  }, [onDemoExpired]);
 
   const stopStreamTracks = useCallback(() => {
     if (recordTimerRef.current !== null) {
@@ -457,9 +476,39 @@ export function CustomerVoiceDeskView({
         };
       },
       transcribeAudio: (wavBlob, hint, conversationId) =>
-        api.transcribeAudio(wavBlob, hint, conversationId),
-      sendMessage: (conversationId, transcript) =>
-        api.sendMessage(conversationId, transcript),
+        api.transcribeAudio(wavBlob, hint, conversationId, demoTokenRef.current || undefined),
+      sendMessage: async (conversationId, transcript) => {
+        try {
+          if (demoTokenRef.current) {
+            return await api.sendDemoCustomerMessage(demoTokenRef.current, transcript, {
+              conversationId,
+            });
+          }
+          return await api.sendMessage(conversationId, transcript);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 410 && onDemoExpiredRef.current) {
+            onDemoExpiredRef.current(err.message);
+          }
+          throw err;
+        }
+      },
+      switchLanguage: async (conversationId, language) => {
+        try {
+          if (demoTokenRef.current) {
+            return await api.switchDemoCustomerLanguage(
+              demoTokenRef.current,
+              language,
+              conversationId
+            );
+          }
+          return await api.switchLanguage(conversationId, language);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 410 && onDemoExpiredRef.current) {
+            onDemoExpiredRef.current(err.message);
+          }
+          throw err;
+        }
+      },
       playMessage: (msg) => playMessageAndWait(msg),
       stopPlayback: stopAudioPlayback,
       onStateChange: (snapshot) => {
@@ -703,10 +752,16 @@ export function CustomerVoiceDeskView({
     setErrorMsg(null);
     setVoiceError(null);
     try {
-      const res = await api.sendMessage(session.id, textToSend.trim(), {
-        requestTypeId: options?.requestTypeId,
-        action: options?.action,
-      });
+      const res = demoToken
+        ? await api.sendDemoCustomerMessage(demoToken, textToSend.trim(), {
+            conversationId: session.id,
+            requestTypeId: options?.requestTypeId,
+            action: options?.action,
+          })
+        : await api.sendMessage(session.id, textToSend.trim(), {
+            requestTypeId: options?.requestTypeId,
+            action: options?.action,
+          });
       onSessionChange(res.session);
       if (res.request) {
         onRequestCreated(res.request);
@@ -727,6 +782,9 @@ export function CustomerVoiceDeskView({
         }
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
+        onDemoExpired(err.message);
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Unable to send message.');
     } finally {
       setSending(false);
@@ -880,15 +938,16 @@ export function CustomerVoiceDeskView({
             setIsTranscribing(true);
             try {
               const wavResult = await convertBlobToMono16kWav(recordedBlob);
-              const hint =
-                session.language === 'mr'
-                  ? 'mr'
-                  : session.language === 'hi'
-                    ? 'hi'
-                    : business.supportedLanguages.includes('hinglish')
-                      ? 'hinglish'
-                      : session.language;
-              const sttRes = await api.transcribeAudio(wavResult.wavBlob, hint, session.id);
+              const hint = resolveVadLanguageHint(
+                session.language,
+                business.supportedLanguages
+              );
+              const sttRes = await api.transcribeAudio(
+                wavResult.wavBlob,
+                hint,
+                session.id,
+                demoToken || undefined
+              );
               if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) return;
 
               setPendingTranscript({
@@ -899,6 +958,9 @@ export function CustomerVoiceDeskView({
               });
             } catch (err) {
               if (!isMountedRef.current || convGenerationRef.current !== activeGeneration) return;
+              if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
+                onDemoExpired(err.message);
+              }
               setVoiceError(err instanceof Error ? err.message : 'Unable to transcribe recording.');
             } finally {
               if (isMountedRef.current) {
@@ -948,24 +1010,43 @@ export function CustomerVoiceDeskView({
   };
 
   const handleLanguageSwitch = async (lang: SupportedLanguage) => {
-    if (!session || sending || isRecording || liveTurnBusy || session.language === lang) return;
+    if (!session || isRecording || isPreparingVoice || isPlayingGreeting) return;
+    if (liveSnapshot.active && liveControllerRef.current) {
+      setErrorMsg(null);
+      setVoiceError(null);
+      await liveControllerRef.current.requestLanguageSwitch(lang);
+      return;
+    }
+    if (sending || session.language === lang) return;
+    const seq = ++langSwitchSeqRef.current;
+    const targetSessionId = session.id;
     setSending(true);
     setErrorMsg(null);
     try {
-      const res = await api.switchLanguage(session.id, lang);
+      const res = demoToken
+        ? await api.switchDemoCustomerLanguage(demoToken, lang, targetSessionId)
+        : await api.switchLanguage(targetSessionId, lang);
+      if (!isMountedRef.current || langSwitchSeqRef.current !== seq) {
+        return;
+      }
       onSessionChange(res.session);
-      if (!liveSnapshot.active) {
-        const latestAssistant = [...res.session.messages]
-          .reverse()
-          .find((m) => m.role === 'assistant');
-        if (latestAssistant && voiceStatus?.configured && autoSpeak) {
-          speakAssistantMessage(latestAssistant, false).catch(() => {});
-        }
+      const latestAssistant = [...res.session.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+      if (latestAssistant && voiceStatus?.configured && autoSpeak) {
+        speakAssistantMessage(latestAssistant, false).catch(() => {});
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to switch language.');
+      if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
+        onDemoExpired(err.message);
+      }
+      if (isMountedRef.current && langSwitchSeqRef.current === seq) {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to switch language.');
+      }
     } finally {
-      setSending(false);
+      if (isMountedRef.current && langSwitchSeqRef.current === seq) {
+        setSending(false);
+      }
     }
   };
 
@@ -977,10 +1058,17 @@ export function CustomerVoiceDeskView({
     setSending(true);
     setErrorMsg(null);
     try {
-      const res = await api.escalateConversation(
-        session.id,
-        'Customer clicked Request Human Assistance'
-      );
+      const res = demoToken
+        ? await api.escalateDemoConversation(
+            demoToken,
+            'Customer clicked Request Human Assistance',
+            undefined,
+            session.id
+          )
+        : await api.escalateConversation(
+            session.id,
+            'Customer clicked Request Human Assistance'
+          );
       onSessionChange(res.session);
       if (res.request) {
         onRequestCreated(res.request);
@@ -992,6 +1080,9 @@ export function CustomerVoiceDeskView({
         speakAssistantMessage(latestAssistant, false).catch(() => {});
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
+        onDemoExpired(err.message);
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Unable to request human assistance.');
     } finally {
       setSending(false);
@@ -1039,10 +1130,15 @@ export function CustomerVoiceDeskView({
     setSending(true);
     setErrorMsg(null);
     try {
-      const res = await api.updateCollectedFields(session.id, draftEdits);
+      const res = demoToken
+        ? await api.updateDemoCollectedFields(demoToken, draftEdits, session.id)
+        : await api.updateCollectedFields(session.id, draftEdits);
       onSessionChange(res.session);
       setEditingFields(false);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 410 && onDemoExpired) {
+        onDemoExpired(err.message);
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Failed to update fields.');
     } finally {
       setSending(false);
@@ -1070,8 +1166,14 @@ export function CustomerVoiceDeskView({
     : 0;
   const isTerminalState = session.state === 'submitted' || session.state === 'escalated';
 
-  const statusHelperText = liveSnapshot.autoplayBlockedMessage
-    ? liveSnapshot.notice || 'Browser paused audio playback. Tap Play & Resume to continue.'
+  const pendingSwitchLabel = liveSnapshot.pendingLanguageSwitch
+    ? `Switching to ${LANGUAGE_LABELS[liveSnapshot.pendingLanguageSwitch]} after this turn…`
+    : null;
+
+  const statusHelperText = pendingSwitchLabel
+    ? pendingSwitchLabel
+    : liveSnapshot.autoplayBlockedMessage
+      ? liveSnapshot.notice || 'Browser paused audio playback. Tap Play & Resume to continue.'
     : liveSnapshot.active || liveSnapshot.status === 'error'
       ? liveSnapshot.notice ||
         (liveSnapshot.status === 'starting'
@@ -1183,16 +1285,25 @@ export function CustomerVoiceDeskView({
             >
               {business.supportedLanguages.map((lang) => {
                 const active = session.language === lang;
+                const pendingTarget = liveSnapshot.pendingLanguageSwitch === lang;
                 return (
                   <button
                     key={lang}
                     type="button"
-                    disabled={sending || isRecording || liveTurnBusy}
+                    disabled={
+                      sending ||
+                      isRecording ||
+                      isPreparingVoice ||
+                      isPlayingGreeting ||
+                      (!liveSnapshot.active && liveTurnBusy)
+                    }
                     onClick={() => handleLanguageSwitch(lang)}
                     className={`min-h-[36px] px-1.5 py-1 text-xs font-medium rounded-md transition-colors truncate cursor-pointer ${
                       active
                         ? 'bg-white text-[#0F766E] shadow-xs'
-                        : 'text-[#4B5553] hover:text-[#161B1A]'
+                        : pendingTarget
+                          ? 'bg-[#CCFBF1] text-[#0F766E]'
+                          : 'text-[#4B5553] hover:text-[#161B1A]'
                     }`}
                   >
                     {LANGUAGE_LABELS[lang]}
@@ -1736,9 +1847,16 @@ export function CustomerVoiceDeskView({
       {/* Context Bar */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-[#E6E1D6]">
         <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-tight text-[#161B1A]">
-            {business.name}
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-2xl font-semibold tracking-tight text-[#161B1A]">
+              {business.name}
+            </h1>
+            {demoToken && (
+              <span className="px-2 py-0.5 text-[11px] font-medium text-[#0F766E] bg-[#F0FDFA] border border-[#CCFBF1] rounded-md">
+                Temporary Demo
+              </span>
+            )}
+          </div>
           <p className="mt-1 text-sm text-[#4B5553] flex flex-wrap items-center gap-x-2 gap-y-1">
             <span>{business.category}</span>
             <span aria-hidden="true">·</span>
@@ -1752,7 +1870,7 @@ export function CustomerVoiceDeskView({
           </p>
         </div>
 
-        {/* Language Switcher + Escalate Action */}
+        {/* Language Switcher + Escalate + Optional End Demo */}
         <div className="flex flex-wrap items-center gap-3 shrink-0">
           <div
             role="group"
@@ -1761,16 +1879,25 @@ export function CustomerVoiceDeskView({
           >
             {business.supportedLanguages.map((lang) => {
               const active = session.language === lang;
+              const pendingTarget = liveSnapshot.pendingLanguageSwitch === lang;
               return (
                 <button
                   key={lang}
                   type="button"
-                  disabled={sending || isRecording || liveTurnBusy}
+                  disabled={
+                    sending ||
+                    isRecording ||
+                    isPreparingVoice ||
+                    isPlayingGreeting ||
+                    (!liveSnapshot.active && liveTurnBusy)
+                  }
                   onClick={() => handleLanguageSwitch(lang)}
                   className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
                       ? 'bg-white text-[#0F766E] shadow-xs'
-                      : 'text-[#4B5553] hover:text-[#161B1A]'
+                      : pendingTarget
+                        ? 'bg-[#CCFBF1] text-[#0F766E]'
+                        : 'text-[#4B5553] hover:text-[#161B1A]'
                   }`}
                 >
                   {LANGUAGE_LABELS[lang]}
@@ -1788,6 +1915,16 @@ export function CustomerVoiceDeskView({
             >
               <PhoneForwarded className="w-3.5 h-3.5" aria-hidden="true" />
               Request Human Assistance
+            </button>
+          )}
+
+          {demoToken && onEndDemo && (
+            <button
+              type="button"
+              onClick={() => void onEndDemo()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#B91C1C] bg-white border border-[#FECACA] hover:bg-[#FEF2F2] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              End Demo
             </button>
           )}
         </div>

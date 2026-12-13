@@ -159,7 +159,7 @@ export interface ServiceRequestRecord {
   updatedAt: string;
 }
 
-export type ActiveScreen = 'desk' | 'inbox' | 'setup';
+export type ActiveScreen = 'desk' | 'inbox' | 'setup' | 'voice_setup';
 
 export interface VoiceStatus {
   configured: boolean;
@@ -185,5 +185,54 @@ export interface VoiceSynthesizeResponse {
   targetLanguageCode: 'en-IN' | 'hi-IN' | 'mr-IN';
   speaker: string;
   model: string;
+}
+
+export type DemoWorkspaceStatus = 'draft' | 'confirmed' | 'active' | 'ended';
+export type DemoSessionOrigin = 'web' | 'mobile';
+
+export interface VoiceSetupMessage {
+  id: string;
+  role: 'owner' | 'assistant';
+  content: string;
+  language: SupportedLanguage;
+  timestamp: string;
+}
+
+export interface DemoWorkspace {
+  id: string;
+  token: string;
+  status: DemoWorkspaceStatus;
+  origin: DemoSessionOrigin | null;
+  setupLanguage: SupportedLanguage;
+  draftBusiness: BusinessConfig;
+  setupMessages: VoiceSetupMessage[];
+  missingFields: string[];
+  confirmedBusiness: BusinessConfig | null;
+  activeConversationId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  endedAt: string | null;
+  expiresAt: string | null;
+  lastActivityAt: string;
+}
+
+export type DemoSSEEventType =
+  | 'snapshot'
+  | 'message.created'
+  | 'language.changed'
+  | 'session.updated'
+  | 'request.created'
+  | 'demo.ended';
+
+export interface DemoSSEEvent {
+  seq: number;
+  type: DemoSSEEventType;
+  token: string;
+  timestamp: string;
+  workspace: DemoWorkspace;
+  session: ConversationSession | null;
+  requests: ServiceRequestRecord[];
+  latestMessage?: ChatMessage | null;
+  request?: ServiceRequestRecord | null;
 }
 
